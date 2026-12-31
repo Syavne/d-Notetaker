@@ -163,6 +163,10 @@ cargo test --test live_pulse -- --ignored   # needs a working PulseAudio/PipeWir
 DNOTETAKER_DIARIZATION_WAV=path/to/chunk.wav cargo test --test live_diarization -- --ignored
 ```
 
+Diarization tuning tools live in `tools/diarization/` (anonymized STT-TTS benchmark
+export, dry-run Rust runner, DER/boundary/fragmentation metrics); see
+`tools/diarization/README.md`.
+
 The live test creates an isolated pid-named null sink (no loopback, so no audible
 playback), plays steady background noise followed by a generated 440 Hz tone with
 `paplay`, and checks that noise opens no chunk while the tone produces one valid raw WAV

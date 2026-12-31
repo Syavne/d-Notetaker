@@ -4,6 +4,7 @@ use crate::session::{InterventionManifest, ManifestStore};
 use crate::vad::{GateFrame, resample_frame_16k_mono};
 use crate::wav::WavChunkWriter;
 use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
 use sherpa_onnx::{SpeakerEmbeddingExtractor, SpeakerEmbeddingExtractorConfig};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -174,12 +175,23 @@ pub enum DiarEvent {
   SegmentClosed,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvaluatedTurn {
+  pub speaker: String,
+  pub start_ms: u64,
+  pub duration_ms: u64,
+  pub confidence: Option<f64>,
+  pub uncertain: bool,
+}
+
 struct ActiveTurn {
   label: String,
   confidence: Option<f64>,
   uncertain: bool,
-  writer: WavChunkWriter,
+  writer: Option<WavChunkWriter>,
   manifest_index: Option<usize>,
+  start_ms: u64,
+  data_bytes: u64,
 }
 
 pub struct LiveSplitter {
@@ -188,11 +200,12 @@ pub struct LiveSplitter {
   frame_samples: u64,
   config: DiarizationConfig,
   embedder: Arc<dyn SpeakerEmbedder>,
-  manifest: Arc<ManifestStore>,
+  manifest: Option<Arc<ManifestStore>>,
   track_index: usize,
   track_id: String,
   track_dir: PathBuf,
-  shared: Arc<TrackShared>,
+  shared: Option<Arc<TrackShared>>,
+  completed_turns: Vec<EvaluatedTurn>,
   clusters: Vec<SpeakerCluster>,
   current_turn: Option<ActiveTurn>,
   island: Vec<FrameSamples>,
@@ -216,8 +229,56 @@ impl LiveSplitter {
     shared: Arc<TrackShared>,
     config: DiarizationConfig,
   ) -> Self {
-    let frame_samples = spec.frames_for_ms(frame_ms).max(1);
     let track_dir = manifest.dir().join(&track_id);
+    let mut splitter = Self::with_parts(
+      spec,
+      frame_ms,
+      embedder,
+      Some(manifest),
+      track_index,
+      track_id,
+      track_dir,
+      Some(shared),
+      config,
+    );
+    splitter.completed_turns = Vec::new();
+    splitter
+  }
+
+  pub fn new_dry_run(
+    spec: SampleSpec,
+    frame_ms: u32,
+    embedder: Arc<dyn SpeakerEmbedder>,
+    config: DiarizationConfig,
+  ) -> Self {
+    let mut splitter = Self::with_parts(
+      spec,
+      frame_ms,
+      embedder,
+      None,
+      0,
+      String::new(),
+      PathBuf::new(),
+      None,
+      config,
+    );
+    splitter.completed_turns = Vec::new();
+    splitter
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn with_parts(
+    spec: SampleSpec,
+    frame_ms: u32,
+    embedder: Arc<dyn SpeakerEmbedder>,
+    manifest: Option<Arc<ManifestStore>>,
+    track_index: usize,
+    track_id: String,
+    track_dir: PathBuf,
+    shared: Option<Arc<TrackShared>>,
+    config: DiarizationConfig,
+  ) -> Self {
+    let frame_samples = spec.frames_for_ms(frame_ms).max(1);
     Self {
       spec,
       frame_ms,
@@ -229,6 +290,7 @@ impl LiveSplitter {
       track_id,
       track_dir,
       shared,
+      completed_turns: Vec::new(),
       clusters: Vec::new(),
       current_turn: None,
       island: Vec::new(),
@@ -238,6 +300,16 @@ impl LiveSplitter {
       gap_before_island: VecDeque::new(),
       gap_buffer: VecDeque::new(),
       next_turn_number: 1,
+    }
+  }
+
+  pub fn completed_turns(&self) -> &[EvaluatedTurn] {
+    &self.completed_turns
+  }
+
+  fn set_problem(&self, message: impl Into<String>) {
+    if let Some(shared) = &self.shared {
+      shared.set_problem(message);
     }
   }
 
@@ -419,9 +491,7 @@ impl LiveSplitter {
     let (label, confidence, uncertain) = match self.embedder.embed(&samples) {
       Ok(embedding) => self.assign_speaker(embedding),
       Err(error) => {
-        self
-          .shared
-          .set_problem(format!("live splitting embedding failed: {error:#}"));
+        self.set_problem(format!("live splitting embedding failed: {error:#}"));
         ("U".to_string(), None, true)
       }
     };
@@ -480,45 +550,57 @@ impl LiveSplitter {
     }
     let first_index = frames[0].index;
     let start_ms = frames_to_ms(first_index, self.frame_samples, self.spec.rate);
-    let filename = format!(
-      "{:06}_{}_{:09}ms.wav",
-      self.next_turn_number, label, start_ms
-    );
-    let relative = format!("{}/interventions/{}", self.track_id, filename);
-    let directory = self.track_dir.join("interventions");
-    std::fs::create_dir_all(&directory)
-      .with_context(|| format!("create interventions directory {}", directory.display()))?;
-    let path = directory.join(&filename);
-    let writer = WavChunkWriter::create(&path, self.spec)?;
-    let manifest_index = match self.manifest.add_intervention(
-      self.track_index,
-      InterventionManifest {
-        file: relative,
-        speaker: label.clone(),
-        start_ms,
-        duration_ms: None,
-        data_bytes: 0,
-        finalized: false,
-        confidence,
-        uncertain,
-      },
-    ) {
-      Ok(index) => Some(index),
-      Err(error) => {
-        self
-          .shared
-          .set_problem(format!("manifest update failed: {error:#}"));
-        None
-      }
+    let dry_run = self.manifest.is_none();
+    let (writer, manifest_index) = if dry_run {
+      (None, None)
+    } else {
+      let filename = format!(
+        "{:06}_{}_{:09}ms.wav",
+        self.next_turn_number, label, start_ms
+      );
+      let relative = format!("{}/interventions/{}", self.track_id, filename);
+      let directory = self.track_dir.join("interventions");
+      std::fs::create_dir_all(&directory)
+        .with_context(|| format!("create interventions directory {}", directory.display()))?;
+      let path = directory.join(&filename);
+      let writer = WavChunkWriter::create(&path, self.spec)?;
+      let manifest = self
+        .manifest
+        .as_ref()
+        .expect("manifest present in non-dry mode");
+      let manifest_index = match manifest.add_intervention(
+        self.track_index,
+        InterventionManifest {
+          file: relative,
+          speaker: label.clone(),
+          start_ms,
+          duration_ms: None,
+          data_bytes: 0,
+          finalized: false,
+          confidence,
+          uncertain,
+        },
+      ) {
+        Ok(index) => Some(index),
+        Err(error) => {
+          self.set_problem(format!("manifest update failed: {error:#}"));
+          None
+        }
+      };
+      (Some(writer), manifest_index)
     };
     self.next_turn_number += 1;
-    self.shared.intervention_opened();
+    if let Some(shared) = &self.shared {
+      shared.intervention_opened();
+    }
     self.current_turn = Some(ActiveTurn {
       label,
       confidence,
       uncertain,
       writer,
       manifest_index,
+      start_ms,
+      data_bytes: 0,
     });
     self.write_turn_frames(frames)
   }
@@ -527,7 +609,7 @@ impl LiveSplitter {
     while let Some(frame) = frames.first() {
       let should_rotate = match self.current_turn.as_ref() {
         Some(turn) => {
-          let next_bytes = turn.writer.data_bytes() + frame.data.len() as u64;
+          let next_bytes = turn.data_bytes + frame.data.len() as u64;
           bytes_to_ms(next_bytes, &self.spec) > self.config.max_intervention_ms
             || next_bytes > self.config.max_intervention_bytes
         }
@@ -554,24 +636,38 @@ impl LiveSplitter {
       .current_turn
       .as_mut()
       .ok_or_else(|| anyhow!("intervention frame without active turn"))?;
-    turn.writer.write_pcm(&frame.data)?;
+    if let Some(writer) = turn.writer.as_mut() {
+      writer.write_pcm(&frame.data)?;
+    }
+    turn.data_bytes += frame.data.len() as u64;
     Ok(())
   }
 
   fn finish_turn_writer(&mut self, turn: ActiveTurn) -> Result<()> {
-    let data_bytes = turn.writer.finish()?;
+    let data_bytes = match turn.writer {
+      Some(writer) => writer.finish()?,
+      None => turn.data_bytes,
+    };
     let duration_ms = bytes_to_ms(data_bytes, &self.spec);
-    if let Some(index) = turn.manifest_index
+    if let Some(manifest) = &self.manifest
+      && let Some(index) = turn.manifest_index
       && let Err(error) =
-        self
-          .manifest
-          .finish_intervention(self.track_index, index, duration_ms, data_bytes)
+        manifest.finish_intervention(self.track_index, index, duration_ms, data_bytes)
     {
-      self
-        .shared
-        .set_problem(format!("manifest update failed: {error:#}"));
+      self.set_problem(format!("manifest update failed: {error:#}"));
     }
-    self.shared.intervention_finished();
+    if self.manifest.is_none() {
+      self.completed_turns.push(EvaluatedTurn {
+        speaker: turn.label,
+        start_ms: turn.start_ms,
+        duration_ms,
+        confidence: turn.confidence,
+        uncertain: turn.uncertain,
+      });
+    }
+    if let Some(shared) = &self.shared {
+      shared.intervention_finished();
+    }
     Ok(())
   }
 
@@ -965,5 +1061,23 @@ mod tests {
     splitter.end_segment().unwrap();
     assert!(manifest.snapshot().tracks[0].interventions.is_empty());
     fs::remove_dir_all(root).unwrap();
+  }
+  #[test]
+  fn dry_run_records_turns_without_writing_files() {
+    let spec = spec();
+    let config = DiarizationConfig::default();
+    let mut splitter = LiveSplitter::new_dry_run(spec, 20, Arc::new(BucketEmbedder), config);
+    for index in 0..20 {
+      splitter.push_frame(frame(index, 0.6, true)).unwrap();
+    }
+    for index in 20..35 {
+      splitter.push_frame(frame(index, 0.0, false)).unwrap();
+    }
+    splitter.end_segment().unwrap();
+    let turns = splitter.completed_turns();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].speaker, "S1");
+    assert!(turns[0].duration_ms > 0);
+    assert_eq!(turns[0].start_ms, 0);
   }
 }

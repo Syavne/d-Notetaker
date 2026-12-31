@@ -43,6 +43,8 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
 | `src/tui.rs` | Picker/recording screens, live-split checkbox under sources, key handling, virtual-sink lifecycle, signal-hook shutdown flag, fake-Pulse state tests |
 | `tests/live_pulse.rs` | Ignored end-to-end Pulse test: virtual sink ensure/teardown, noise/tone playback into isolated sink, WebRTC VAD capture, raw chunk + finalized intervention file checks |
 | `tests/live_diarization.rs` | Ignored real-model streaming check on a WAV chunk (`DNOTETAKER_DIARIZATION_WAV`), e.g. chunk 344 → 3 speakers |
+| `examples/diarize_bench.rs` | Dry-run WAV → turn JSON runner for tuning (`DIAR_*` env overrides) |
+| `tools/diarization/` | Local STT-TTS anonymized benchmark exporter + metrics evaluator; artifacts stay in gitignored `notes/` |
 
 ## Non-negotiable invariants
 
