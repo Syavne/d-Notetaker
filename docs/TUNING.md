@@ -91,7 +91,7 @@ parameters without rebuilding.
 | `min_new_speaker_ms` | 1000 | Cumulative speech required across pending unknown islands before minting |
 | `min_new_speaker_islands` | 2 | Pending unknown islands required before minting |
 | `pending_match_threshold` | 0.45 | Similarity required to accumulate an unmatched island into a pending candidate |
-| `max_pending_speakers` | 8 | Bounded pending-candidate pool |
+| `max_pending_speakers` | 8 | Bounded pending-candidate pool (progress-ranked eviction) |
 | `max_prototypes` | 16 | Per-speaker prototype cap |
 | `max_speakers` | 64 | Hard speaker-cluster cap before `U` fallback |
 | `pause_split_ms` | 200 | Speech-island split threshold |
@@ -143,6 +143,14 @@ during this tuning pass; all comparisons used the same VAD gates and chunk bound
      `uncertain` when cosine ≥0.05, otherwise `U`;
    - a pending candidate must accumulate ≥2 islands and ≥1 s total speech before
      promotion; a single ≥3 s unknown island may mint directly;
+   - retention rules added after the first tuning pass, then re-benchmarked (see
+     *Follow-up: pending-pool retention rules*): a minted speaker folds in the prototypes of pending
+     candidates that match it at `threshold_id`, a candidate already covered by a grown
+     cluster at `threshold_id` is dropped instead of promoted (drifting speakers were
+     still minting duplicate clusters before this), and a full pool replaces only its
+     weakest candidate, ranked by progress toward both minting gates
+     (`min(islands/min_new_speaker_islands, speech/min_new_speaker_ms)`) so a candidate
+     one short island from promotion is not discarded for a fresh 400 ms island;
    - lowering `threshold_id` from 0.60 to 0.55 reduced the uncertain band without
      increasing degradation; lowering `threshold_new` below 0.45 (e.g. 0.35) increased
      speaker error and DER, so `threshold_new` stayed 0.45;
@@ -160,6 +168,12 @@ during this tuning pass; all comparisons used the same VAD gates and chunk bound
    case while still filtering short outliers.
 
 ## Results
+
+These numbers come from the tuning pass at `22901d5`/`1c00dec` with the parameters
+adopted in item 3 of *Tuning process and observations* as they stood then, i.e. before
+the pending-pool retention rules (mint-time folding, roster re-check, progress-ranked
+eviction) were added. The follow-up subsection below re-measures the same corpus with
+those rules in force.
 
 ### Aggregate (6 sessions, 498 turns, 111 min timeline)
 
@@ -186,6 +200,51 @@ during this tuning pass; all comparisons used the same VAD gates and chunk bound
 | `bench_004` | 3 / 12 → 3 | 33 / 46 → 39 | 5.5% → 6.7% | 53.7% → 64.3% | 22% → 26% | 0% → 0% |
 | `bench_005` | 3 / 17 → 5 | 115 / 154 → 141 | 7.3% → 8.2% | 41.2% → 45.6% | 23% → 13% | 5% → 0% |
 | `bench_006` | 3 / 17 → 5 | 141 / 150 → 128 | 1.0% → 0.7% | 20.8% → 26.1% | 17% → 16% | 9% → 0.8% |
+
+### Follow-up: pending-pool retention rules
+
+Re-measured with the shipped defaults (same six sessions, same runner and 250 ms collar)
+after the retention rules listed in item 3 of *Tuning process and observations*:
+mint-time folding of matching candidates, roster re-check before promotion, and
+progress-ranked eviction on a full pool.
+
+```sh
+python3 tools/diarization/evaluate.py \
+  --benchmark notes/tuning-benchmark/benchmark.json \
+  --runner target/release/examples/diarize_bench \
+  --outputs notes/tuning-outputs/post-retention \
+  --out notes/tuning-outputs/post-retention-metrics.json \
+  --collar-ms 250
+```
+
+| Metric | Tuned | + Retention rules |
+|---|---:|---:|
+| DER (after majority mapping) | 3.22% | 3.2% |
+| Missed speech | 0.84% | 0.8% |
+| False alarm | ~0.00% | ~0.00% |
+| Speaker error | 2.38% | 2.4% |
+| Speaker accuracy | 97.6% | 97.6% |
+| Avg. predicted speakers (GT 3.0) | 4.3 | 4.0 |
+| Avg. speaker-change boundary F1 | 51.0% | 53.0% |
+| Predicted turns / GT turn | 1.08 | 1.07 |
+| Uncertain interventions | 15.0% | 15% |
+| `U` interventions | 0.2% | 0% |
+
+| Session | Pred speakers (GT) tuned → +rules | Pred turns tuned → +rules | DER tuned → +rules | Boundary F1 tuned → +rules |
+|---|---|---|---|---|
+| `bench_001` | 5 → 5 (4) | 89 → 89 | 5.5% → 5.5% | 73.5% → 73.5% |
+| `bench_002` | 6 → 4 (3) | 115 → 110 | 1.3% → 1.2% | 41.2% → 53.8% |
+| `bench_003` | 2 → 2 (2) | 27 → 27 | 5.0% → 5.0% | 55.6% → 55.6% |
+| `bench_004` | 3 → 3 (3) | 39 → 39 | 6.7% → 6.7% | 64.3% → 64.3% |
+| `bench_005` | 5 → 4 (3) | 141 → 141 | 8.2% → 8.3% | 45.6% → 45.6% |
+| `bench_006` | 5 → 6 (3) | 128 → 129 | 0.7% → 0.7% | 26.1% → 25.0% |
+
+Net effect: two sessions lost a duplicate cluster (`bench_002`, `bench_005`), average
+predicted speakers fell 4.3 → 4.0 against 3.0 true, and boundary F1 gained 2.0 points at
+flat DER. `bench_006` is one cluster worse (5 → 6) and 1.1 points of boundary F1 lower;
+its DER is unchanged and it stays the session with the most spurious label changes around
+a dominant speaker, so it is the session to inspect if the retention rules are tuned
+further. Chunk 344 (`tests/live_diarization.rs`) still yields exactly `S1/S2/S3`.
 
 ### Interpretation
 
@@ -222,5 +281,10 @@ during this tuning pass; all comparisons used the same VAD gates and chunk bound
   `single_island_mint_ms=3000`, `min_new_speaker_ms=1000`,
   `min_new_speaker_islands=2`, `short_assign_floor=0.05`, `max_prototypes=16`,
   `max_speakers=64` are the current tuned defaults.
+- The pending pool retains evidence deliberately: progress-ranked eviction, mint-time
+  folding of matching candidates, and roster re-checking before promotion. All three are
+  pinned by `diarization` unit tests, and the benchmark re-run above shows their effect
+  (4.3 → 4.0 predicted clusters, +2.0 boundary F1, flat DER, one session one cluster
+  worse).
 - Raw chunks and the mandatory safety backup path are unaffected by tuning.
 - Chunk 344 remains a clean 3-speaker (`S1/S2/S3`) regression check.

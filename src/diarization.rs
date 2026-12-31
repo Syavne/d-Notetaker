@@ -469,26 +469,66 @@ impl LiveSplitter {
     ("U".to_string(), None, true)
   }
 
-  /// Consume confidently matching (`>= threshold_id`) pending candidates when
-  /// a cluster is minted so their evidence folds into its prototypes and cannot
-  /// later mint a duplicate. Uncertain-band candidates may be distinct speakers
-  /// and stay pending.
-  fn consume_pending_for_mint(&mut self, prototypes: &[Vec<f32>]) -> Vec<Vec<f32>> {
-    let mut extra = Vec::new();
-    self.pending_speakers.retain(|pending| {
-      let matches = pending.prototypes.iter().any(|candidate| {
-        prototypes
+  /// Promotion progress on a 0..=1000 scale: how close a candidate is to
+  /// satisfying *both* minting gates. Minting requires `min_new_speaker_islands`
+  /// *and* `min_new_speaker_ms`, so progress is the smaller of the two ratios:
+  /// a candidate that only oversatisfies one gate is no closer to promotion.
+  fn pending_progress(islands: usize, duration_ms: u64, min_islands: usize, min_ms: u64) -> u64 {
+    let islands = ((islands as u64).saturating_mul(1000) / min_islands.max(1) as u64).min(1000);
+    let speech = (duration_ms.saturating_mul(1000) / min_ms.max(1)).min(1000);
+    islands.min(speech)
+  }
+
+  /// True when the existing roster already covers `candidate` at `threshold_id`.
+  /// Clusters gain prototypes over time, so a candidate that was unmatched when
+  /// it was created can become redundant later; promoting it would mint a
+  /// duplicate label for a speaker that is already tracked.
+  fn roster_covers(clusters: &[SpeakerCluster], candidate: &[Vec<f32>], threshold: f32) -> bool {
+    clusters.iter().any(|cluster| {
+      cluster.prototypes.iter().any(|prototype| {
+        candidate
           .iter()
-          .any(|prototype| cosine(prototype, candidate) >= self.config.threshold_id)
-      });
-      if matches {
-        for prototype in &pending.prototypes {
-          if prototypes.len() + extra.len() < self.config.max_prototypes {
-            extra.push(prototype.clone());
-          }
+          .any(|item| cosine(prototype, item) >= threshold)
+      })
+    })
+  }
+
+  /// Consume pending candidates whose evidence the roster already covers (see
+  /// `roster_covers`) or that confidently match (`>= threshold_id`) the cluster
+  /// being minted, folding their prototypes into the new cluster while prototype
+  /// slots remain. The prototypes that proved the match fold first so a consumed
+  /// candidate stays represented. A matching candidate whose evidence cannot fit
+  /// is kept pending instead of deleted outright; the next mint prunes it against
+  /// the roster, so it still cannot mint a duplicate. Uncertain-band candidates
+  /// may be distinct speakers and stay pending.
+  fn consume_pending_for_mint(&mut self, prototypes: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    let threshold = self.config.threshold_id;
+    let max_prototypes = self.config.max_prototypes;
+    let mut extra: Vec<Vec<f32>> = Vec::new();
+    self.pending_speakers.retain(|pending| {
+      if Self::roster_covers(&self.clusters, &pending.prototypes, threshold) {
+        return false;
+      }
+      let mut anchors: Vec<&Vec<f32>> = Vec::new();
+      let mut rest: Vec<&Vec<f32>> = Vec::new();
+      for candidate in &pending.prototypes {
+        if prototypes
+          .iter()
+          .any(|prototype| cosine(prototype, candidate) >= threshold)
+        {
+          anchors.push(candidate);
+        } else {
+          rest.push(candidate);
         }
       }
-      !matches
+      if anchors.is_empty() {
+        return true;
+      }
+      let slots = max_prototypes.saturating_sub(prototypes.len() + extra.len());
+      let folded = slots.min(anchors.len() + rest.len());
+      extra.extend(anchors.into_iter().chain(rest).take(folded).cloned());
+      // Consumed once its evidence landed; kept when no slot was available.
+      folded == 0
     });
     extra
   }
@@ -501,14 +541,28 @@ impl LiveSplitter {
       self.pending_speakers.push(pending);
       return;
     }
-    // Evict the least-developed candidate (fewest islands, then least speech)
-    // so a nearly-ready candidate is not discarded for a fresh short island.
-    if let Some(index) = self
+    // A full pool keeps the candidates closest to promotion: replace only its
+    // weakest member, and only when the incoming candidate is strictly closer to
+    // promotion than it. A tie (or a weaker newcomer) keeps the pooled candidate
+    // instead of churning: its next matching island re-enters the pool, and the
+    // audio itself always lives in the raw chunks.
+    let min_islands = self.config.min_new_speaker_islands;
+    let min_ms = self.config.min_new_speaker_ms;
+    let incoming =
+      Self::pending_progress(pending.islands, pending.duration_ms, min_islands, min_ms);
+    let weakest = self
       .pending_speakers
       .iter()
       .enumerate()
-      .min_by_key(|(_, item)| (item.islands, item.duration_ms))
-      .map(|(index, _)| index)
+      .map(|(index, item)| {
+        (
+          index,
+          Self::pending_progress(item.islands, item.duration_ms, min_islands, min_ms),
+        )
+      })
+      .min_by_key(|(_, progress)| *progress);
+    if let Some((index, weakest)) = weakest
+      && incoming > weakest
     {
       self.pending_speakers[index] = pending;
     }
@@ -615,6 +669,16 @@ impl LiveSplitter {
       let ready = pending.islands >= self.config.min_new_speaker_islands
         && pending.duration_ms >= self.config.min_new_speaker_ms;
       if ready {
+        // The candidate predates cluster drift: drop it once the roster covers
+        // it instead of minting a duplicate label for a tracked speaker.
+        if Self::roster_covers(
+          &self.clusters,
+          &self.pending_speakers[index].prototypes,
+          self.config.threshold_id,
+        ) {
+          self.pending_speakers.remove(index);
+          return self.fallback_assignment(best_index, best_score);
+        }
         let pending = self.pending_speakers.remove(index);
         if let Some(label) = self.mint_cluster(pending.prototypes) {
           return (label, None, false);
@@ -1305,6 +1369,13 @@ mod tests {
       .map(|item| item.speaker.as_str())
       .collect();
     assert_eq!(speakers, vec!["S1", "U", "S2"]);
+    // `U` and newly minted speakers never carry a confidence score.
+    let confidences: Vec<Option<f64>> = snapshot.tracks[0]
+      .interventions
+      .iter()
+      .map(|item| item.confidence)
+      .collect();
+    assert_eq!(confidences, vec![None, None, None]);
     fs::remove_dir_all(root).unwrap();
   }
 
@@ -1401,6 +1472,177 @@ mod tests {
     // The 2-island/800 ms candidate survives eviction when the new 1-island
     // candidate arrives, so a further matching island promotes it to S2.
     assert_eq!(speakers, vec!["S1", "U", "U", "U", "U", "S2"]);
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn full_pending_pool_keeps_candidate_closer_to_promotion() {
+    let root = temp_root("pending-eviction-progress");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let embedder = Arc::new(SequenceEmbedder {
+      vectors: Mutex::new(vec![
+        vec![1.0, 0.0, 0.0, 0.0],
+        vec![0.0, 1.0, 0.0, 0.0],
+        vec![0.0, 0.0, 1.0, 0.0],
+        vec![0.0, 0.0, 0.0, 1.0],
+        vec![0.0, 1.0, 0.0, 0.0],
+        vec![0.0, 1.0, 0.0, 0.0],
+      ]),
+    });
+    let config = DiarizationConfig {
+      max_pending_speakers: 2,
+      single_island_mint_ms: 0,
+      ..DiarizationConfig::default()
+    };
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      embedder,
+      manifest.clone(),
+      0,
+      track_id,
+      shared,
+      config,
+    );
+    let mut index = 0u64;
+    // Island lengths: 400 / 400 / 960 / 400 / 400 / 400 ms.
+    let islands = [20, 20, 48, 20, 20, 20];
+    for frames in islands {
+      for _ in 0..frames {
+        splitter.push_frame(frame(index, 0.6, true)).unwrap();
+        index += 1;
+      }
+      splitter.end_segment().unwrap();
+    }
+
+    let speakers: Vec<String> = manifest.snapshot().tracks[0]
+      .interventions
+      .iter()
+      .map(|item| item.speaker.clone())
+      .collect();
+    // The 960 ms single-island candidate is closer to promotion (one more island
+    // and it is ready) than the 400 ms candidates, so the fourth island is not
+    // admitted over it and the two matching 400 ms islands still promote to S2.
+    assert_eq!(speakers, vec!["S1", "U", "U", "U", "U", "S2"]);
+    assert_eq!(splitter.pending_speakers.len(), 1);
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn pending_candidate_survives_mint_when_no_prototype_slot_fits() {
+    let root = temp_root("mint-fold-capacity");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let embedder = Arc::new(SequenceEmbedder {
+      vectors: Mutex::new(vec![
+        vec![1.0, 0.0, 0.0, 0.0],
+        vec![0.0, 1.0, 0.0, 0.0],
+        vec![0.0, 0.4, 0.9165, 0.0],
+        vec![0.0, 0.9, 0.436, 0.0],
+        vec![0.0, 0.4, 0.9165, 0.0],
+      ]),
+    });
+    let config = DiarizationConfig {
+      max_prototypes: 2,
+      ..DiarizationConfig::default()
+    };
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      embedder,
+      manifest.clone(),
+      0,
+      track_id,
+      shared,
+      config,
+    );
+    let mut index = 0u64;
+    // Island lengths: 400 / 400 / 300 / 700 / 400 ms.
+    let islands = [20, 20, 15, 35, 20];
+    for frames in islands {
+      for _ in 0..frames {
+        splitter.push_frame(frame(index, 0.6, true)).unwrap();
+        index += 1;
+      }
+      splitter.end_segment().unwrap();
+    }
+
+    let snapshot = manifest.snapshot();
+    let speakers: Vec<String> = snapshot.tracks[0]
+      .interventions
+      .iter()
+      .map(|item| item.speaker.clone())
+      .collect();
+    // S2 is minted from the promoted candidate, filling both prototype slots, so
+    // the other matching candidate cannot be folded: its evidence stays in the
+    // pool instead of being destroyed. Its next island matches S2 (0.76 cosine)
+    // and is labelled S2 rather than minting a duplicate S3.
+    assert_eq!(speakers, vec!["S1", "U", "U", "S2", "S2"]);
+    assert_eq!(splitter.pending_speakers.len(), 1);
+    assert_eq!(
+      snapshot.tracks[0]
+        .interventions
+        .iter()
+        .filter(|item| item.speaker == "S3")
+        .count(),
+      0
+    );
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn drifted_pending_candidate_is_pruned_instead_of_minting_a_duplicate() {
+    let root = temp_root("pending-roster-prune");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let embedder = Arc::new(SequenceEmbedder {
+      vectors: Mutex::new(vec![
+        vec![1.0, 0.0, 0.0, 0.0],
+        vec![0.44, 0.898, 0.0, 0.0],
+        vec![0.9, 0.436, 0.0, 0.0],
+        vec![0.2, 0.5, 0.8426, 0.0],
+      ]),
+    });
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      embedder,
+      manifest.clone(),
+      0,
+      track_id,
+      shared,
+      DiarizationConfig::default(),
+    );
+    let mut index = 0u64;
+    // Island lengths: 400 / 400 / 400 / 800 ms.
+    let islands = [20, 20, 20, 40];
+    for frames in islands {
+      for _ in 0..frames {
+        splitter.push_frame(frame(index, 0.6, true)).unwrap();
+        index += 1;
+      }
+      splitter.end_segment().unwrap();
+    }
+
+    let snapshot = manifest.snapshot();
+    let speakers: Vec<String> = snapshot.tracks[0]
+      .interventions
+      .iter()
+      .map(|item| item.speaker.clone())
+      .collect();
+    // S1 grew a prototype 0.9-similar to the second island, which now covers the
+    // pending candidate (0.79), so the ready candidate is pruned and the island
+    // falls back to uncertain S1 instead of minting a duplicate S2.
+    assert_eq!(speakers, vec!["S1", "S1", "S1", "S1"]);
+    assert_eq!(splitter.clusters.len(), 1);
+    assert!(splitter.pending_speakers.is_empty());
+    let uncertain: Vec<bool> = snapshot.tracks[0]
+      .interventions
+      .iter()
+      .map(|item| item.uncertain)
+      .collect();
+    assert_eq!(uncertain, vec![false, true, false, true]);
     fs::remove_dir_all(root).unwrap();
   }
 }
