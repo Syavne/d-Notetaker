@@ -171,11 +171,48 @@ pub trait SpeechDetector {
   fn is_speech(&mut self, frame: &[u8]) -> Result<bool>;
 }
 
+pub fn resample_frame_16k_mono(spec: SampleSpec, frame_ms: u32, frame: &[u8]) -> Result<Vec<i16>> {
+  spec.validate()?;
+  if !matches!(frame_ms, 10 | 20 | 30) {
+    bail!("WebRTC VAD requires 10, 20, or 30 ms frames");
+  }
+  let channels = spec.channels as usize;
+  let bytes_per_sample = spec.format.bytes_per_sample() as usize;
+  let frame_stride = channels * bytes_per_sample;
+  let actual_frames = frame.len() / frame_stride;
+  let expected_frames = spec.frames_for_ms(frame_ms).max(1) as usize;
+  let vad_samples = (VAD_SAMPLE_RATE as usize * frame_ms as usize) / 1000;
+  let mut mono = vec![0.0f64; expected_frames];
+  let copy_frames = actual_frames.min(expected_frames);
+  for (frame_index, slot) in mono.iter_mut().enumerate().take(copy_frames) {
+    let mut sum = 0.0;
+    for channel in 0..channels {
+      let offset = frame_index * frame_stride + channel * bytes_per_sample;
+      sum += decode_sample(spec.format, &frame[offset..offset + bytes_per_sample]);
+    }
+    *slot = sum / channels as f64;
+  }
+
+  let mut output = Vec::with_capacity(vad_samples);
+  for output_index in 0..vad_samples {
+    let start = (output_index * expected_frames) / vad_samples;
+    let end = (((output_index + 1) * expected_frames) / vad_samples)
+      .max(start + 1)
+      .min(expected_frames);
+    let average = if start < end {
+      mono[start..end].iter().sum::<f64>() / (end - start) as f64
+    } else {
+      0.0
+    };
+    output.push((average.clamp(-1.0, 1.0) * 32_767.0).round() as i16);
+  }
+  Ok(output)
+}
+
 pub struct WebrtcVad {
   vad: Vad,
   spec: SampleSpec,
-  expected_frame_samples: u64,
-  vad_samples: usize,
+  frame_ms: u32,
 }
 
 impl WebrtcVad {
@@ -194,52 +231,22 @@ impl WebrtcVad {
       _ => VadMode::VeryAggressive,
     };
     let vad = Vad::new_with_rate_and_mode(SampleRate::Rate16kHz, mode);
-    let vad_samples = (VAD_SAMPLE_RATE as usize * frame_ms as usize) / 1000;
     Ok(Self {
       vad,
       spec,
-      expected_frame_samples: spec.frames_for_ms(frame_ms),
-      vad_samples,
+      frame_ms,
     })
   }
 
+  #[cfg(test)]
   fn resample_frame(&self, frame: &[u8]) -> Vec<i16> {
-    let channels = self.spec.channels as usize;
-    let bytes_per_sample = self.spec.format.bytes_per_sample() as usize;
-    let frame_stride = channels * bytes_per_sample;
-    let actual_frames = frame.len() / frame_stride;
-    let expected_frames = self.expected_frame_samples.max(1) as usize;
-    let mut mono = vec![0.0f64; expected_frames];
-    let copy_frames = actual_frames.min(expected_frames);
-    for (frame_index, slot) in mono.iter_mut().enumerate().take(copy_frames) {
-      let mut sum = 0.0;
-      for channel in 0..channels {
-        let offset = frame_index * frame_stride + channel * bytes_per_sample;
-        sum += decode_sample(self.spec.format, &frame[offset..offset + bytes_per_sample]);
-      }
-      *slot = sum / channels as f64;
-    }
-
-    let mut output = Vec::with_capacity(self.vad_samples);
-    for output_index in 0..self.vad_samples {
-      let start = (output_index * expected_frames) / self.vad_samples;
-      let end = (((output_index + 1) * expected_frames) / self.vad_samples)
-        .max(start + 1)
-        .min(expected_frames);
-      let average = if start < end {
-        mono[start..end].iter().sum::<f64>() / (end - start) as f64
-      } else {
-        0.0
-      };
-      output.push((average.clamp(-1.0, 1.0) * 32_767.0).round() as i16);
-    }
-    output
+    resample_frame_16k_mono(self.spec, self.frame_ms, frame).unwrap_or_default()
   }
 }
 
 impl SpeechDetector for WebrtcVad {
   fn is_speech(&mut self, frame: &[u8]) -> Result<bool> {
-    let samples = self.resample_frame(frame);
+    let samples = resample_frame_16k_mono(self.spec, self.frame_ms, frame)?;
     self
       .vad
       .is_voice_segment(&samples)
@@ -251,6 +258,7 @@ impl SpeechDetector for WebrtcVad {
 pub struct GateFrame {
   pub index: u64,
   pub data: Vec<u8>,
+  pub is_speech: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,6 +275,7 @@ struct BufferedFrame {
   index: u64,
   data: Vec<u8>,
   rms_sq: f64,
+  is_speech: bool,
 }
 
 impl BufferedFrame {
@@ -274,6 +283,7 @@ impl BufferedFrame {
     GateFrame {
       index: self.index,
       data: self.data,
+      is_speech: self.is_speech,
     }
   }
 }
@@ -384,6 +394,7 @@ impl VadGate {
       index,
       data: frame,
       rms_sq: rms * rms,
+      is_speech,
     };
 
     match self.take_mode() {
@@ -480,6 +491,7 @@ impl VadGate {
               .map(|frame| GateFrame {
                 index: frame.index,
                 data: frame.data.clone(),
+                is_speech: frame.is_speech,
               })
               .collect();
             let dropped: Vec<BufferedFrame> = silence.split_off(kept_count);

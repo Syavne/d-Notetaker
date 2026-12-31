@@ -11,7 +11,14 @@ manifest.
 - Linux with PulseAudio or PipeWire-Pulse and the `pactl` / `parec` tools
   (`pulseaudio-utils` on Debian/Ubuntu, or the `pipewire-pulse` tools).
 - Rust toolchain with edition 2024 support (tested with Rust 1.100) and a C compiler
-  for the `webrtc-vad` build dependency via `cc`.
+  for the `webrtc-vad` build dependency via `cc`. `sherpa-onnx` downloads its prebuilt
+  native libraries on first build (network needed unless cached or `SHERPA_ONNX_LIB_DIR`
+  is set).
+- Speaker model at `models/nemo_en_titanet_small.onnx` (39 MB, gitignored). It is
+  required for live speaker splitting; override the path with
+  `DNOTETAKER_SPEAKER_MODEL`. If missing, raw recording still works and live splitting
+  is disabled with a warning. Download it with:
+  `mkdir -p models && curl -L -o models/nemo_en_titanet_small.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_titanet_small.onnx`
 - `paplay` is needed only for the optional ignored live test.
 - `pavucontrol` (optional) makes it easy to route a conference app's output to the
   virtual sink.
@@ -40,15 +47,18 @@ virtual sink `(virtual output)`; unsupported formats are `[!]` and cannot be sel
 
 | Key | Picker action |
 |---|---|
-| `↑` / `↓` | Move selection |
-| `Space` | Toggle selected source |
+| `↑` / `↓` | Move source selection |
+| `Space` | Toggle focused source or the live-splitting checkbox |
+| `Tab` | Move focus between the source list and the checkbox below it |
 | `a` | Toggle all supported sources |
 | `Enter` / `r` | Start recording selected sources |
 | `f` | Refresh source list |
 | `q` / `Esc` / `Ctrl-C` | Quit |
 
-While recording, sources are locked and the screen shows elapsed time, track state,
-chunk counts, and bytes saved:
+The checkbox below the source list controls **live speaker splitting** and is on by
+default; it affects the next recording start. While recording, sources are locked and
+the screen shows elapsed time, track state, raw chunk/intervention counts, bytes saved,
+and whether live splitting is on:
 
 | Key | Recording action |
 |---|---|
@@ -72,22 +82,30 @@ notes/
 └── 2026-12-31_14-05-09/
     ├── manifest.json
     ├── 01-camera-mono/
-    │   ├── 000001_000000000ms.wav
-    │   └── 000002_000000420ms.wav
+    │   ├── 000001_000000000ms.wav          # raw continuous chunk (safety backup)
+    │   ├── 000002_000000420ms.wav
+    │   └── interventions/
+    │       ├── 000001_S1_000001090ms.wav   # live speaker intervention
+    │       └── 000002_S2_000003590ms.wav
     └── 02-notetaker-virtual-sink/
-        └── 000001_000000000ms.wav
+        ├── 000001_000000000ms.wav
+        └── interventions/
+            └── 000001_S1_000000040ms.wav
 ```
 
-- Chunk names are `<sequence:06>_<start_ms:09>ms.wav`; `start_ms` is the chunk start
-  offset in that track's captured timeline.
+- Raw chunk names are `<sequence:06>_<start_ms:09>ms.wav`; intervention names are
+  `<sequence:06>_<speaker>_<start_ms:09>ms.wav`; `start_ms` is the start offset in that
+  track's captured timeline. Raw chunks are always written and kept as the mandatory
+  safety backup even when interventions are produced.
 - Collisions in the same second get a `-2`, `-3`, ... suffix.
-- `manifest.json` (schema version 2) records the app version, local and UTC start
+- `manifest.json` (schema version 3) records the app version, local and UTC start
   timestamps, VAD settings (`frame_ms`, `aggressiveness`, `pre_roll_ms`,
   `speech_start_ms`, `silence_ms`, `min_utterance_ms`, `rms_floor`, `trailing_trim_ms`),
   and per-track metadata (`id`, `kind`, `source_name`, `description`, `sample_rate`,
-  `channels`, `sample_format`, and chunks with `file`, `start_ms`, `duration_ms`,
-  `data_bytes`, and `finalized`).
-- `notes/` is ignored by git.
+  `channels`, `sample_format`, raw chunks with `file`, `start_ms`, `duration_ms`,
+  `data_bytes`, `finalized`, and interventions with `file`, `speaker`, `start_ms`,
+  `duration_ms`, `data_bytes`, `finalized`, `confidence`, `uncertain`).
+- `notes/` and `models/` are ignored by git.
 
 ## Audio behavior
 
@@ -112,6 +130,24 @@ notes/
   `manifest.json` is written atomically and updates open-chunk progress every 2 s, so a
   crash or forced kill leaves playable chunks and up-to-date metadata (at most the last
   unflushed buffer and < 2 s of manifest progress are at risk).
+- **Live speaker splitting:** when enabled (default), each track gets a separate bounded
+  diarizer thread fed `GateFrame`s over a size-bounded channel (target 8 MiB / 16–1024
+  frames depending on native frame size); raw chunks are written first and never wait
+  for ONNX inference (brief manifest mutex/sync contention with diarizer metadata writes
+  is still possible). Speech islands (split at ≥200 ms pauses, minimum turn 300 ms,
+  same-speaker gaps ≤1 s merged within a VAD segment, 40 ms padding, 10 s / 16 MiB island
+  block cap) are embedded with in-process TitaNet-small via `sherpa-onnx` and assigned
+  anonymous per-track speaker labels `S1..Sn` (cosine match ≥0.60, new <0.45, uncertain
+  0.45–0.60, `U` when embedding fails or the 16-speaker cap is hit; new speakers have no
+  fabricated confidence score). An empty VAD gate close (≥700 ms silence) always ends
+  the turn, so same-speaker speech after a gate gap gets a new intervention file. One
+  shared embedder extractor serializes ONNX calls across tracks. Intervention WAVs rotate
+  at 300 s/256 MiB and use the same crash-safe writer. Queue overflow drops diarization
+  work with a track problem (first problem retained) while raw chunks remain complete.
+  Very long continuous speech is split into ≤10 s/16 MiB blocks and speaker changes
+  without pauses inside a block are not detected (best effort). A model failure warning
+  is shown while recording, appended to the stop message, and the picker checkbox shows
+  `(model unavailable)` until a start succeeds with a working model.
 - **No conversion/compression:** files are uncompressed PCM WAV (or IEEE float WAV for
   `float32le`). Storage for a long call is roughly `rate × channels × bytes/sample ×
   duration`; check free space before multi-hour sessions.
@@ -124,17 +160,20 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build
 cargo test --test live_pulse -- --ignored   # needs a working PulseAudio/PipeWire-Pulse session
+DNOTETAKER_DIARIZATION_WAV=path/to/chunk.wav cargo test --test live_diarization -- --ignored
 ```
 
 The live test creates an isolated pid-named null sink (no loopback, so no audible
 playback), plays steady background noise followed by a generated 440 Hz tone with
-`paplay`, and checks that noise opens no chunk while the tone produces one valid WAV
-chunk with expected duration and RMS level. All other tests are offline: synthetic PCM
-with injected speech detectors exercises the VAD gate (noise, blips, RMS floor,
-pre-roll, trailing trim), chunk rotation, partial final frames, manifest updates,
-Pulse parsing/provisioning with a fake runner, and TUI state with a fake Pulse backend;
-the WebRTC detector is also unit-tested across supported formats/rates, silence, and
-noise.
+`paplay`, and checks that noise opens no chunk while the tone produces one valid raw WAV
+chunk and a finalized live speaker intervention. The ignored `live_diarization` test
+feeds a real WAV chunk through the streaming splitter with the real TitaNet model (e.g.
+chunk 344 produces three speaker interventions). All other tests are offline: synthetic
+PCM and fake embedders exercise the VAD gate (noise, blips, RMS floor, pre-roll, trailing
+trim), live splitting (clusters, speaker bands, merge/rotation/failure), chunk rotation,
+partial final frames, manifest updates, Pulse parsing/provisioning, and TUI state
+including the live-split checkbox; the WebRTC detector is unit-tested across supported
+formats/rates, silence, and noise.
 
 ## Project layout
 
@@ -145,9 +184,11 @@ noise.
 | `src/session.rs` | Session directory, track ids, manifest serialization/atomic writes |
 | `src/wav.rs` | Chunked WAV writer with header patching and syncs |
 | `src/vad.rs` | WebRTC VAD detector (native-format 16 kHz mono copy), speech gate, pre-roll/pending buffers, RMS floor |
-| `src/recorder.rs` | Recorder orchestration, `parec` workers, chunk rotation, status |
-| `src/tui.rs` | Ratatui picker/recording UI and key handling |
-| `tests/live_pulse.rs` | Ignored live PulseAudio smoke test |
+| `src/diarization.rs` | In-process TitaNet/sherpa-onnx embedder, online speaker clusters, streaming island splitter, live intervention writer |
+| `src/recorder.rs` | Recorder orchestration, `parec` workers, supervised diarizer threads/bounded queue, chunk rotation, status |
+| `src/tui.rs` | Ratatui picker/recording UI, live-split checkbox, key handling |
+| `tests/live_pulse.rs` | Ignored live PulseAudio smoke test (raw chunk + finalized intervention) |
+| `tests/live_diarization.rs` | Ignored real-model streaming check on a WAV chunk (`DNOTETAKER_DIARIZATION_WAV`) |
 | `.omo/` | Local plan, evidence, and notepads (gitignored) |
 
 ## Limitations
@@ -156,6 +197,13 @@ noise.
 - No live playback/monitoring of selected sources while recording.
 - No pause/resume, chapter marks, compressed codecs, or STT transcription in this
   version; the manifest and separate tracks are structured for later STT consumption.
+- Live speaker labels are anonymous and local to each track (`S1..Sn`, capped at 16);
+  matching names against the STT-TTS speaker store is a future step. Overlapping
+  speakers, very short interjections (<300 ms), same-speaker merging across a VAD gate
+  close, and speaker changes inside a pause-free island block are not reliably split.
+  Model loading failure disables interventions with a warning while raw chunks continue.
+- Raw workers can briefly contend with diarizer manifest updates on the shared manifest
+  mutex during atomic fsyncs; they never wait for ONNX inference.
 - Fixed VAD parameters and chunk limits; SIGINT/SIGTERM/SIGHUP trigger graceful
   shutdown (stop/join workers, finalize chunks, unload the virtual sink, restore the
   terminal). SIGQUIT/SIGKILL and power loss still rely on periodic flushes and next-open

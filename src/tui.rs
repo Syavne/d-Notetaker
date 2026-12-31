@@ -1,6 +1,8 @@
 use crate::pulse::{Device, Pulse, VIRTUAL_SINK_NAME, VirtualSink};
-use crate::recorder::{Recorder, TrackInfo, TrackState};
+use crate::recorder::{Recorder, RecorderOptions, TrackInfo, TrackState};
+use crate::vad::VadConfig;
 use anyhow::{Context, Result};
+use chrono::Local;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -25,6 +27,13 @@ struct RecordingSnapshot {
   elapsed: Duration,
   session_dir: PathBuf,
   tracks: Vec<TrackInfo>,
+  live_split: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerFocus {
+  Sources,
+  LiveSplit,
 }
 
 pub struct App {
@@ -34,6 +43,9 @@ pub struct App {
   devices: Vec<Device>,
   selected: Vec<bool>,
   list_state: ListState,
+  focus: PickerFocus,
+  live_split: bool,
+  live_split_unavailable: bool,
   mode: Mode,
   message: Option<String>,
   notes_root: PathBuf,
@@ -69,6 +81,9 @@ impl App {
       devices,
       selected,
       list_state,
+      focus: PickerFocus::Sources,
+      live_split: true,
+      live_split_unavailable: false,
       mode: Mode::Picker,
       message: None,
       notes_root,
@@ -169,15 +184,29 @@ impl App {
     }
   }
 
+  fn recorder_options(&self) -> RecorderOptions {
+    RecorderOptions {
+      live_split: self.live_split,
+      speaker_model_path: None,
+    }
+  }
+
   fn start_recording(&mut self) {
     let devices = self.selected_devices();
     if devices.is_empty() {
       self.message = Some("Select at least one supported source before recording".to_string());
       return;
     }
-    match Recorder::start(&self.notes_root, &devices) {
+    match Recorder::start_with_options(
+      &self.notes_root,
+      &devices,
+      VadConfig::default(),
+      Local::now(),
+      self.recorder_options(),
+    ) {
       Ok(recorder) => {
-        self.message = None;
+        self.live_split_unavailable = recorder.warning().is_some();
+        self.message = recorder.warning().map(str::to_string);
         self.mode = Mode::Recording(recorder);
       }
       Err(error) => {
@@ -190,14 +219,15 @@ impl App {
     let previous = std::mem::replace(&mut self.mode, Mode::Picker);
     if let Mode::Recording(mut recorder) = previous {
       let session_dir = recorder.session_dir().display().to_string();
-      match recorder.stop() {
-        Ok(()) => {
-          self.message = Some(format!("Recording saved to {session_dir}"));
-        }
-        Err(error) => {
-          self.message = Some(format!("Stopped with errors ({session_dir}): {error:#}"));
-        }
+      let warning = recorder.warning().map(str::to_string);
+      let mut message = match recorder.stop() {
+        Ok(()) => format!("Recording saved to {session_dir}"),
+        Err(error) => format!("Stopped with errors ({session_dir}): {error:#}"),
+      };
+      if let Some(warning) = warning {
+        message.push_str(&format!(" · {warning}"));
       }
+      self.message = Some(message);
     }
   }
 
@@ -223,12 +253,28 @@ impl App {
           return Ok(());
         }
         match key.code {
-          KeyCode::Up => self.move_selection(-1),
-          KeyCode::Down => self.move_selection(1),
-          KeyCode::Char(' ') => self.toggle_current(),
-          KeyCode::Char('a') => self.toggle_all(),
+          KeyCode::Tab | KeyCode::BackTab => {
+            self.focus = match self.focus {
+              PickerFocus::Sources => PickerFocus::LiveSplit,
+              PickerFocus::LiveSplit => PickerFocus::Sources,
+            };
+          }
+          KeyCode::Up if self.focus == PickerFocus::Sources => self.move_selection(-1),
+          KeyCode::Down if self.focus == PickerFocus::Sources => self.move_selection(1),
+          KeyCode::Char(' ') => match self.focus {
+            PickerFocus::Sources => self.toggle_current(),
+            PickerFocus::LiveSplit => {
+              self.live_split = !self.live_split;
+              self.message = Some(if self.live_split {
+                "Live speaker splitting enabled".to_string()
+              } else {
+                "Live speaker splitting disabled".to_string()
+              });
+            }
+          },
+          KeyCode::Char('a') if self.focus == PickerFocus::Sources => self.toggle_all(),
+          KeyCode::Char('f') if self.focus == PickerFocus::Sources => self.refresh_devices(),
           KeyCode::Char('r') | KeyCode::Enter => self.start_recording(),
-          KeyCode::Char('f') => self.refresh_devices(),
           _ => {}
         }
       }
@@ -247,10 +293,18 @@ impl App {
   }
 
   fn render_picker(&mut self, frame: &mut Frame) {
-    let [header_area, info_area, main_area, message_area, footer_area] = Layout::vertical([
+    let [
+      header_area,
+      info_area,
+      main_area,
+      checkbox_area,
+      message_area,
+      footer_area,
+    ] = Layout::vertical([
       Constraint::Length(1),
       Constraint::Length(1),
       Constraint::Min(3),
+      Constraint::Length(1),
       Constraint::Length(1),
       Constraint::Length(1),
     ])
@@ -320,17 +374,41 @@ impl App {
           ListItem::new(Line::from(Span::styled(text, style)))
         })
         .collect();
-      let list = List::new(items)
-        .block(Block::bordered().title("Sources"))
-        .highlight_style(
+      let (highlight_style, highlight_symbol) = if self.focus == PickerFocus::Sources {
+        (
           Style::default()
             .bg(Color::Blue)
             .fg(Color::White)
             .add_modifier(Modifier::BOLD),
+          "▶ ",
         )
-        .highlight_symbol("▶ ");
+      } else {
+        (Style::default().fg(Color::Gray), "  ")
+      };
+      let list = List::new(items)
+        .block(Block::bordered().title("Sources"))
+        .highlight_style(highlight_style)
+        .highlight_symbol(highlight_symbol);
       frame.render_stateful_widget(list, main_area, &mut self.list_state);
     }
+
+    let checkbox_marker = if self.live_split { "[x]" } else { "[ ]" };
+    let checkbox_text =
+      format!(" {checkbox_marker} Live speaker splitting (intervention files + raw chunks backup)");
+    let checkbox_style = if self.focus == PickerFocus::LiveSplit {
+      Style::default()
+        .bg(Color::Blue)
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD)
+    } else if self.live_split {
+      Style::default().fg(Color::Green)
+    } else {
+      Style::default().fg(Color::DarkGray)
+    };
+    frame.render_widget(
+      Paragraph::new(Span::styled(checkbox_text, checkbox_style)),
+      checkbox_area,
+    );
 
     if let Some(message) = &self.message {
       frame.render_widget(
@@ -339,8 +417,10 @@ impl App {
       );
     }
     frame.render_widget(
-      Paragraph::new("↑/↓ move  Space toggle  a all  Enter/r record  f refresh  q quit")
-        .style(Style::default().fg(Color::DarkGray)),
+      Paragraph::new(
+        "↑/↓ move  Space toggle  Tab live-split  a all  Enter/r record  f refresh  q quit",
+      )
+      .style(Style::default().fg(Color::DarkGray)),
       footer_area,
     );
   }
@@ -363,9 +443,12 @@ impl App {
       Span::raw(format!("  → {}", snapshot.session_dir.display())),
     ]);
     frame.render_widget(Paragraph::new(header), header_area);
+    let live_label = if snapshot.live_split { "on" } else { "off" };
     frame.render_widget(
-      Paragraph::new("Sources locked for this session — stopping finalizes and syncs every chunk")
-        .style(Style::default().fg(Color::DarkGray)),
+      Paragraph::new(format!(
+        "Sources locked — stopping finalizes chunks · Live speaker splitting: {live_label}"
+      ))
+      .style(Style::default().fg(Color::DarkGray)),
       info_area,
     );
 
@@ -392,11 +475,13 @@ impl App {
           Style::default().add_modifier(Modifier::BOLD),
         ),
         Span::raw(format!(
-          "  {} {}  ·  chunks {}/{}  ·  {} saved",
+          "  {} {}  ·  chunks {}/{}  ·  interventions {}/{}  ·  {} saved",
           track.device.kind.short_label(),
           track.device.spec_text(),
           shared.chunks_finished(),
           shared.chunks_opened(),
+          shared.interventions_finished(),
+          shared.interventions_opened(),
           format_bytes(shared.bytes_saved())
         )),
       ];
@@ -434,6 +519,7 @@ impl App {
         elapsed: recorder.elapsed(),
         session_dir: recorder.session_dir().to_path_buf(),
         tracks: recorder.tracks().to_vec(),
+        live_split: recorder.live_split_enabled(),
       }),
     };
     match snapshot {
@@ -691,5 +777,26 @@ mod tests {
       );
       drop(signals);
     }
+  }
+  #[test]
+  fn live_split_checkbox_defaults_on_and_toggles_with_tab_space() {
+    let (pulse, _calls) = fake_pulse();
+    let mut app = App::with_pulse(pulse, test_notes_root()).unwrap();
+    assert!(app.live_split);
+    assert_eq!(app.focus, PickerFocus::Sources);
+    app
+      .handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+      .unwrap();
+    assert_eq!(app.focus, PickerFocus::LiveSplit);
+    app
+      .handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))
+      .unwrap();
+    assert!(!app.live_split);
+    assert!(app.message.as_deref().unwrap_or("").contains("disabled"));
+    app
+      .handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))
+      .unwrap();
+    assert!(app.live_split);
+    assert!(app.message.as_deref().unwrap_or("").contains("enabled"));
   }
 }

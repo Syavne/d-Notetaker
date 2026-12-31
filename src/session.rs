@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const MANIFEST_VERSION: u32 = 2;
+pub const MANIFEST_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VadManifest {
@@ -47,6 +47,19 @@ pub struct ChunkManifest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InterventionManifest {
+  pub file: String,
+  pub speaker: String,
+  pub start_ms: u64,
+  pub duration_ms: Option<u64>,
+  pub data_bytes: u64,
+  pub finalized: bool,
+  pub confidence: Option<f64>,
+  #[serde(default)]
+  pub uncertain: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TrackManifest {
   pub id: String,
   pub kind: String,
@@ -56,6 +69,8 @@ pub struct TrackManifest {
   pub channels: u16,
   pub sample_format: String,
   pub chunks: Vec<ChunkManifest>,
+  #[serde(default)]
+  pub interventions: Vec<InterventionManifest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -115,6 +130,7 @@ impl ManifestStore {
           channels: spec.channels,
           sample_format: spec.format.as_str().to_string(),
           chunks: Vec::new(),
+          interventions: Vec::new(),
         });
       }
       Ok(tracks)
@@ -215,6 +231,67 @@ impl ManifestStore {
     self.update_chunk(
       track_index,
       chunk_index,
+      Some(duration_ms),
+      data_bytes,
+      true,
+    )
+  }
+
+  pub fn add_intervention(
+    &self,
+    track_index: usize,
+    intervention: InterventionManifest,
+  ) -> Result<usize> {
+    let mut manifest = self.lock_manifest();
+    let track = manifest
+      .tracks
+      .get_mut(track_index)
+      .ok_or_else(|| anyhow::anyhow!("track index {track_index} out of range"))?;
+    let intervention_index = track.interventions.len();
+    track.interventions.push(intervention);
+    if let Err(error) = write_manifest_atomic(&self.manifest_path, &manifest) {
+      manifest.tracks[track_index].interventions.pop();
+      return Err(error);
+    }
+    Ok(intervention_index)
+  }
+
+  pub fn update_intervention(
+    &self,
+    track_index: usize,
+    intervention_index: usize,
+    duration_ms: Option<u64>,
+    data_bytes: u64,
+    finalized: bool,
+  ) -> Result<()> {
+    let mut manifest = self.lock_manifest();
+    let track = manifest
+      .tracks
+      .get_mut(track_index)
+      .ok_or_else(|| anyhow::anyhow!("track index {track_index} out of range"))?;
+    let intervention = track
+      .interventions
+      .get_mut(intervention_index)
+      .ok_or_else(|| anyhow::anyhow!("intervention index {intervention_index} out of range"))?;
+    if let Some(duration_ms) = duration_ms {
+      intervention.duration_ms = Some(duration_ms);
+    }
+    intervention.data_bytes = data_bytes;
+    intervention.finalized = finalized;
+    write_manifest_atomic(&self.manifest_path, &manifest)?;
+    Ok(())
+  }
+
+  pub fn finish_intervention(
+    &self,
+    track_index: usize,
+    intervention_index: usize,
+    duration_ms: u64,
+    data_bytes: u64,
+  ) -> Result<()> {
+    self.update_intervention(
+      track_index,
+      intervention_index,
       Some(duration_ms),
       data_bytes,
       true,
@@ -474,6 +551,76 @@ mod tests {
       serde_json::from_slice(&fs::read(store.manifest_path()).unwrap()).unwrap();
     assert_eq!(on_disk.tracks[0].chunks[0].duration_ms, Some(20));
     assert!(on_disk.tracks[0].chunks[0].finalized);
+    fs::remove_dir_all(root).unwrap();
+  }
+  #[test]
+  fn manifest_store_persists_interventions() {
+    let root = temp_dir("interventions");
+    let device = device("mic-source", "Camera Mono", DeviceKind::Input);
+    let store =
+      ManifestStore::create(&root, &[device], started_time(), &VadConfig::default()).unwrap();
+    let index = store
+      .add_intervention(
+        0,
+        InterventionManifest {
+          file: "01-camera-mono/interventions/000001_S1_000000000ms.wav".to_string(),
+          speaker: "S1".to_string(),
+          start_ms: 0,
+          duration_ms: None,
+          data_bytes: 0,
+          finalized: false,
+          confidence: Some(1.0),
+          uncertain: false,
+        },
+      )
+      .unwrap();
+    assert_eq!(index, 0);
+    store
+      .update_intervention(0, index, Some(120), 3840, false)
+      .unwrap();
+    store.finish_intervention(0, index, 340, 10880).unwrap();
+    let on_disk: SessionManifest =
+      serde_json::from_slice(&fs::read(store.manifest_path()).unwrap()).unwrap();
+    assert_eq!(on_disk.version, MANIFEST_VERSION);
+    let intervention = &on_disk.tracks[0].interventions[0];
+    assert_eq!(intervention.speaker, "S1");
+    assert_eq!(intervention.start_ms, 0);
+    assert_eq!(intervention.duration_ms, Some(340));
+    assert_eq!(intervention.data_bytes, 10880);
+    assert!(intervention.finalized);
+    assert_eq!(intervention.confidence, Some(1.0));
+    fs::remove_dir_all(root).unwrap();
+  }
+  #[test]
+  fn failed_intervention_manifest_add_rolls_back_memory() {
+    let root = temp_dir("intervention-failure");
+    let device = device("mic", "Mic", DeviceKind::Input);
+    let store =
+      ManifestStore::create(&root, &[device], started_time(), &VadConfig::default()).unwrap();
+    let tmp_path = store.dir().join("manifest.json.tmp");
+    fs::create_dir(&tmp_path).unwrap();
+    let error = store
+      .add_intervention(
+        0,
+        InterventionManifest {
+          file: "01-mic/interventions/000001_S1_000000000ms.wav".to_string(),
+          speaker: "S1".to_string(),
+          start_ms: 0,
+          duration_ms: None,
+          data_bytes: 0,
+          finalized: false,
+          confidence: None,
+          uncertain: false,
+        },
+      )
+      .unwrap_err();
+    assert!(error.to_string().contains("manifest.json.tmp"));
+    assert!(store.snapshot().tracks[0].interventions.is_empty());
+    fs::remove_dir(&tmp_path).unwrap();
+    store.flush().unwrap();
+    let on_disk: SessionManifest =
+      serde_json::from_slice(&fs::read(store.manifest_path()).unwrap()).unwrap();
+    assert!(on_disk.tracks[0].interventions.is_empty());
     fs::remove_dir_all(root).unwrap();
   }
 }

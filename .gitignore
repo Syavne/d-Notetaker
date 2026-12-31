@@ -4,6 +4,9 @@
 # Recorded audio and session metadata
 /notes/
 
+# Downloaded model asset
+/models/
+
 # Local plans and evidence scratch
 .omo/
 

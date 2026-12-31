@@ -199,6 +199,7 @@ fn live_virtual_sink_and_tone_capture() {
   let manifest = recorder.manifest().snapshot();
   let track = &manifest.tracks[0];
   assert_eq!(track.source_name, monitor_name);
+  assert!(manifest.version >= 3);
   assert_eq!(track.chunks.len(), 1, "chunks: {:?}", track.chunks);
   let chunk = &track.chunks[0];
   assert!(chunk.finalized, "chunk should be finalized: {:?}", chunk);
@@ -239,6 +240,29 @@ fn live_virtual_sink_and_tone_capture() {
     u16::from_le_bytes([bytes[20], bytes[21]]),
     spec.format.wav_format_tag()
   );
+
+  if std::path::Path::new("models/nemo_en_titanet_small.onnx").is_file() {
+    assert!(
+      recorder.live_split_enabled(),
+      "live splitting should be enabled when the model file is present"
+    );
+    assert!(
+      !track.interventions.is_empty(),
+      "tone should produce a live speaker intervention"
+    );
+    for intervention in &track.interventions {
+      assert!(
+        intervention.finalized,
+        "intervention should be finalized: {intervention:?}"
+      );
+      assert!(!intervention.speaker.is_empty());
+      let path = recorder.session_dir().join(&intervention.file);
+      let bytes = fs::read(&path).expect("read intervention wav");
+      assert_eq!(&bytes[0..4], b"RIFF");
+      assert_eq!(&bytes[8..12], b"WAVE");
+      assert_eq!(bytes.len(), 44 + intervention.data_bytes as usize);
+    }
+  }
 
   drop(recorder);
   let _ = fs::remove_dir_all(&work_root);

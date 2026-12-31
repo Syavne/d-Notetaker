@@ -20,7 +20,8 @@ cargo run --release
 | Unit tests | `cargo test` |
 | Full build | `cargo build` |
 | Live Pulse smoke (ignored by default) | `cargo test --test live_pulse -- --ignored` |
-| Narrow module gates | `cargo test --lib pulse::`, `session::`, `wav::`, `vad::`, `recorder::`, `tui::` |
+| Real-model streaming check (ignored) | `DNOTETAKER_DIARIZATION_WAV=... cargo test --test live_diarization -- --ignored` |
+| Narrow module gates | `cargo test --lib pulse::`, `session::`, `wav::`, `vad::`, `diarization::`, `recorder::`, `tui::` |
 
 The ignored live test needs PulseAudio/PipeWire-Pulse, `pactl`, `parec`, and `paplay`.
 It creates an isolated pid-named null sink (no audible loopback) and removes it on
@@ -34,12 +35,14 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
 | `src/main.rs` | Ratatui terminal init with restore-on-error, track-worker panic hook filter, error exit |
 | `src/lib.rs` | Library module exports |
 | `src/pulse.rs` | `pactl` runner abstraction, JSON source/sink listing, bounded `SampleSpec`/`SampleFormat` (1–384 kHz, 1–32 channels), `VirtualSink` provisioning and teardown |
-| `src/session.rs` | Timestamped session directory allocation, track ids/slugs, manifest schema v2 (`SessionManifest`/`TrackManifest`/`ChunkManifest`/VAD config), atomic manifest writes |
+| `src/session.rs` | Timestamped session directory allocation, track ids/slugs, manifest schema v3 (`SessionManifest`/`TrackManifest`/`ChunkManifest`/`InterventionManifest`/VAD config), atomic manifest writes |
 | `src/wav.rs` | Native-format WAV writer, header patch on flush, `sync_data` every 2 s, 300 s / 256 MiB chunk constants |
-| `src/vad.rs` | `WebrtcVad` detector (native PCM → in-memory mono 16 kHz copy), `SpeechDetector` seam, RMS/dBFS per format, and `VadGate` state machine (pre-roll ring, candidate buffering, min utterance, RMS floor, trailing trim, flush) |
-| `src/recorder.rs` | `Recorder::start`/`stop`, one `parec` child + supervised worker per selected source, checked frame allocation, WebRTC VAD gate wiring, buffered gate decisions, chunk rotation, manifest progress updates, track status atomics |
-| `src/tui.rs` | Picker/recording screens, key handling, virtual-sink lifecycle, signal-hook shutdown flag, fake-Pulse state tests |
-| `tests/live_pulse.rs` | Ignored end-to-end Pulse test: virtual sink ensure/teardown, generated tone playback into isolated sink, real WebRTC VAD-gated capture, format/level checks |
+| `src/vad.rs` | `WebrtcVad` detector (native PCM → in-memory mono 16 kHz copy), `SpeechDetector` seam, `GateFrame { index, data, is_speech }`, RMS/dBFS per format, and `VadGate` state machine (pre-roll ring, candidate buffering, min utterance, RMS floor, trailing trim, flush) |
+| `src/diarization.rs` | `SherpaSpeakerEmbedder` (TitaNet-small ONNX), `SpeakerEmbedder` seam, online per-track speaker clusters, streaming `LiveSplitter` (islands, pauses, padding, intervention rotation), intervention writer |
+| `src/recorder.rs` | `Recorder::start_with_options`/`stop`, one `parec` child + supervised raw worker per source, bounded diarizer channel + supervised diarizer thread, raw-first writes, checked frame allocation, VAD wiring, chunk rotation, track status atomics |
+| `src/tui.rs` | Picker/recording screens, live-split checkbox under sources, key handling, virtual-sink lifecycle, signal-hook shutdown flag, fake-Pulse state tests |
+| `tests/live_pulse.rs` | Ignored end-to-end Pulse test: virtual sink ensure/teardown, noise/tone playback into isolated sink, WebRTC VAD capture, raw chunk + finalized intervention file checks |
+| `tests/live_diarization.rs` | Ignored real-model streaming check on a WAV chunk (`DNOTETAKER_DIARIZATION_WAV`), e.g. chunk 344 → 3 speakers |
 
 ## Non-negotiable invariants
 
@@ -73,15 +76,36 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
 - **Chunk limits:** 300 s or 256 MiB (`MAX_CHUNK_DURATION_MS`, `MAX_CHUNK_BYTES`), well
   below the classic WAV 4 GiB RIFF limit. Rotation must not lose frames or reset the
   session timeline (`start_ms` stays relative to the session's captured-frame timeline).
-- **Manifest is atomic and self-consistent (schema version 2).** `manifest.json` is
+- **Manifest is atomic and self-consistent (schema version 3).** `manifest.json` is
   written via `manifest.json.tmp` + rename; mutations happen under the store mutex. VAD
   metadata stores the STT-TTS-style fields (`aggressiveness`, `pre_roll_ms`,
   `speech_start_ms`, `silence_ms`, `min_utterance_ms`, `rms_floor`, `trailing_trim_ms`).
-  Chunk entries
-  exist from open until close and record `file`, `start_ms`, `duration_ms`, `data_bytes`,
-  and `finalized`. File layout:
-  `notes/<YYYY-MM-DD_HH-MM-SS>[-N]/<NN>-<slug>/<seq:06>_<start_ms:09>ms.wav`.
-  Local and UTC session start times are stored in `manifest.json`.
+  Raw chunk entries exist from open until close and record `file`, `start_ms`,
+  `duration_ms`, `data_bytes`, and `finalized`. Intervention entries record `file`,
+  `speaker` (`S1..Sn`/`U`), `start_ms`, `duration_ms`, `data_bytes`, `finalized`,
+  `confidence`, and `uncertain`. File layout:
+  `notes/<YYYY-MM-DD_HH-MM-SS>[-N]/<NN>-<slug>/<seq:06>_<start_ms:09>ms.wav` and
+  `<NN>-<slug>/interventions/<seq:06>_<speaker>_<start_ms:09>ms.wav`. Local and UTC
+  session start times are stored in `manifest.json`.
+- **Raw chunks are mandatory; live speaker splitting is best effort and asynchronous.**
+  Raw workers write raw chunks first and never wait on ONNX inference; manifest updates
+  still share a mutex and brief fsync contention with diarizer metadata is possible.
+  Live splitting uses a size-bounded `sync_channel` (target 8 MiB, 16–1024 frames) with
+  `try_send`, a supervised `track-diarizer-*` thread, and `LiveSplitter` island logic
+  (pause split 200 ms, min turn 300 ms, merge gap 1 s within a VAD segment, pad 40 ms,
+  island cap 10 s/16 MiB, intervention rotation 300 s/256 MiB, match 0.60/new 0.45,
+  prototypes max 8, clusters max 16, new speakers confidence `None`). A VAD gate close
+  always ends the current intervention; same-speaker merging does not cross segments.
+  One shared embedder mutex serializes ONNX calls across tracks. Queue overflow/embedding
+  failure sets a track problem (first problem retained) but must not interrupt raw
+  recording; `LiveSplitter::drop` avoids re-entry while panicking. A missing/broken model
+  path (`models/nemo_en_titanet_small.onnx` or `DNOTETAKER_SPEAKER_MODEL`) disables
+  splitting with a warning while raw recording continues; the picker checkbox shows
+  `(model unavailable)` and the warning survives the stop message. Never remove raw
+  chunks when interventions are added.
+- **Diarization memory bound:** each track's diarizer queue is sized by frame bytes
+  (target 8 MiB, min 16/max 1024 frames), current island is capped at 10 s **and** 16 MiB
+  native bytes, gap/trailing buffers are frame-count bounded by merge/pause windows.
 - **Virtual sink lifecycle:** `VirtualSink::ensure` owns `DNotetakerSink` (null sink)
   plus its monitor-to-default-sink loopback (20 ms latency), reusing an orphaned
   matching null sink and refreshing the loopback. Load a replacement loopback before
@@ -103,9 +127,10 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
 
 ## TUI contract
 
-- Picker: `↑/↓` move, `Space` toggle (unsupported formats refuse with a message),
-  `a` toggle all supported, `Enter`/`r` start recording, `f` refresh sources,
-  `q`/`Esc`/`Ctrl-C` quit.
+- Picker: `↑/↓` move, `Space` toggle focused source or the live-split checkbox,
+  `Tab` switch focus between source list and the checkbox (default on), unsupported
+  formats refuse with a message, `a` toggle all supported, `Enter`/`r` start recording,
+  `f` refresh sources, `q`/`Esc`/`Ctrl-C` quit.
 - Recording: sources locked; `s`/`Enter` stop and return to picker;
   `q`/`Ctrl-C` stop and quit. Stopping finalizes all open chunks.
 - Empty selection, unsupported source, provisioning failure, and track errors are shown
@@ -118,8 +143,16 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   live monitoring, pause/resume, bookmarks, dynamic source changes, or STT pipeline.
 - SIGINT/SIGTERM/SIGHUP are handled gracefully via `signal-hook`; SIGQUIT/SIGKILL and
   power loss still rely on periodic chunk flushes and next-open sink refresh.
-- Fixed VAD parameters/limits (no UI/config file yet); tuning belongs to a future
-  plan/change. External `pactl` calls and blocking disk sync still have no timeouts.
+- Fixed VAD/diarization parameters (no config file yet); external `pactl` calls and
+  blocking disk sync still have no timeouts.
+- Speaker identification/names (matching STT-TTS enrolled voices) is not implemented;
+  live labels are anonymous per-track `S1..Sn` capped at 16. Island splitting is
+  pause-based with a 10 s/16 MiB block cap; overlapping speech, mid-block speaker changes
+  without pauses, and same-speaker merging across a VAD segment close are missed.
+  `sherpa-onnx` downloads prebuilt native libs on first build (network or
+  `SHERPA_ONNX_LIB_DIR`); `models/` is gitignored and the model file must be present for
+  live splitting. The `live_diarization` ignored test needs `DNOTETAKER_DIARIZATION_WAV`
+  (or its local fallback path) and the model.
 - `webrtc-vad` is a C-backed crate built through `cc`; a C compiler is a build
   requirement. `SpeechDetector` lets unit tests inject deterministic decisions; keep
   real WebRTC classification covered by the ignored live test (noise negative phase plus

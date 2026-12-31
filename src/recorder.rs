@@ -1,3 +1,7 @@
+use crate::diarization::{
+  DiarEvent, DiarizationConfig, LiveSplitter, SherpaSpeakerEmbedder, SpeakerEmbedder,
+  default_model_path,
+};
 use crate::pulse::{Device, SampleSpec};
 use crate::session::{ChunkManifest, ManifestStore};
 use crate::vad::{
@@ -13,6 +17,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -20,6 +25,7 @@ use std::time::{Duration, Instant};
 const PAREC_LATENCY_MSEC: u32 = 20;
 const READ_BUFFER_BYTES: usize = 8192;
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const DIARIZER_QUEUE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -59,18 +65,28 @@ pub struct TrackShared {
   frames_seen: AtomicU64,
   chunks_opened: AtomicU64,
   chunks_finished: AtomicU64,
+  interventions_opened: AtomicU64,
+  interventions_finished: AtomicU64,
   bytes_saved: AtomicU64,
   problem: Mutex<Option<String>>,
 }
 
+impl Default for TrackShared {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
 impl TrackShared {
-  fn new() -> Self {
+  pub fn new() -> Self {
     Self {
       state: AtomicU8::new(TrackState::Starting as u8),
       active: AtomicBool::new(false),
       frames_seen: AtomicU64::new(0),
       chunks_opened: AtomicU64::new(0),
       chunks_finished: AtomicU64::new(0),
+      interventions_opened: AtomicU64::new(0),
+      interventions_finished: AtomicU64::new(0),
       bytes_saved: AtomicU64::new(0),
       problem: Mutex::new(None),
     }
@@ -113,6 +129,22 @@ impl TrackShared {
     self.bytes_saved.load(Ordering::Relaxed)
   }
 
+  pub fn interventions_opened(&self) -> u64 {
+    self.interventions_opened.load(Ordering::Relaxed)
+  }
+
+  pub fn interventions_finished(&self) -> u64 {
+    self.interventions_finished.load(Ordering::Relaxed)
+  }
+
+  pub(crate) fn intervention_opened(&self) {
+    self.interventions_opened.fetch_add(1, Ordering::Relaxed);
+  }
+
+  pub(crate) fn intervention_finished(&self) {
+    self.interventions_finished.fetch_add(1, Ordering::Relaxed);
+  }
+
   pub fn problem(&self) -> Option<String> {
     self
       .problem
@@ -121,7 +153,7 @@ impl TrackShared {
       .clone()
   }
 
-  fn set_problem(&self, message: impl Into<String>) {
+  pub(crate) fn set_problem(&self, message: impl Into<String>) {
     let mut problem = self
       .problem
       .lock()
@@ -150,13 +182,31 @@ struct Worker {
   handle: Option<JoinHandle<()>>,
 }
 
+#[derive(Debug, Clone)]
+pub struct RecorderOptions {
+  pub live_split: bool,
+  pub speaker_model_path: Option<PathBuf>,
+}
+
+impl Default for RecorderOptions {
+  fn default() -> Self {
+    Self {
+      live_split: true,
+      speaker_model_path: None,
+    }
+  }
+}
+
 pub struct Recorder {
   manifest: Arc<ManifestStore>,
   tracks: Vec<TrackInfo>,
   workers: Vec<Worker>,
+  diarizers: Vec<JoinHandle<()>>,
   started: Instant,
   stop_flag: Arc<AtomicBool>,
   stopped: bool,
+  live_split_enabled: bool,
+  warning: Option<String>,
 }
 
 impl Recorder {
@@ -169,6 +219,39 @@ impl Recorder {
     devices: &[Device],
     vad_config: VadConfig,
     started_at: DateTime<Local>,
+  ) -> Result<Self> {
+    Self::start_with_options(
+      notes_root,
+      devices,
+      vad_config,
+      started_at,
+      RecorderOptions::default(),
+    )
+  }
+
+  pub fn start_with_live_split(
+    notes_root: &Path,
+    devices: &[Device],
+    live_split: bool,
+  ) -> Result<Self> {
+    Self::start_with_options(
+      notes_root,
+      devices,
+      VadConfig::default(),
+      Local::now(),
+      RecorderOptions {
+        live_split,
+        speaker_model_path: None,
+      },
+    )
+  }
+
+  pub fn start_with_options(
+    notes_root: &Path,
+    devices: &[Device],
+    vad_config: VadConfig,
+    started_at: DateTime<Local>,
+    options: RecorderOptions,
   ) -> Result<Self> {
     vad_config.validate()?;
     if devices.is_empty() {
@@ -194,6 +277,9 @@ impl Recorder {
       bail!("manifest track count does not match selected sources");
     }
 
+    let (embedder, warning) = init_live_embedder(&options);
+    let live_split_enabled = embedder.is_some();
+
     let stop_flag = Arc::new(AtomicBool::new(false));
     let mut spawned_children = Vec::with_capacity(devices.len());
     for (device, spec) in devices.iter().zip(specs.iter()) {
@@ -212,6 +298,7 @@ impl Recorder {
 
     let mut workers: Vec<Worker> = Vec::with_capacity(devices.len());
     let mut tracks: Vec<TrackInfo> = Vec::with_capacity(devices.len());
+    let mut diarizers: Vec<JoinHandle<()>> = Vec::with_capacity(devices.len());
     for (track_index, (((device, spec), track_id), mut child)) in devices
       .iter()
       .zip(specs)
@@ -225,6 +312,7 @@ impl Recorder {
         let _ = child.kill();
         let _ = child.wait();
         cleanup_workers(&mut workers, &stop_flag);
+        cleanup_diarizers(&mut diarizers);
         if !had_started_workers {
           let _ = fs::remove_dir_all(manifest.dir());
         }
@@ -240,6 +328,35 @@ impl Recorder {
         child: Some(child),
         handle: None,
       });
+
+      let diarizer_sender = if let Some(embedder) = embedder.as_ref() {
+        match spawn_diarizer(
+          spec,
+          vad_config.frame_ms,
+          embedder.clone(),
+          manifest.clone(),
+          track_index,
+          track_id.clone(),
+          shared.clone(),
+        ) {
+          Ok((sender, handle)) => {
+            diarizers.push(handle);
+            Some(sender)
+          }
+          Err(error) => {
+            let had_started_workers = workers.iter().any(|worker| worker.handle.is_some());
+            stop_flag.store(true, Ordering::SeqCst);
+            cleanup_workers(&mut workers, &stop_flag);
+            cleanup_diarizers(&mut diarizers);
+            if !had_started_workers {
+              let _ = fs::remove_dir_all(manifest.dir());
+            }
+            return Err(error);
+          }
+        }
+      } else {
+        None
+      };
 
       let manifest_for_worker = manifest.clone();
       let stop_for_worker = stop_flag.clone();
@@ -261,6 +378,7 @@ impl Recorder {
                 &shared_for_worker,
                 &vad_for_worker,
                 &stop_for_worker,
+                diarizer_sender,
               )
             },
             &shared_for_worker,
@@ -276,6 +394,7 @@ impl Recorder {
           let had_started_workers = workers.iter().any(|worker| worker.handle.is_some());
           stop_flag.store(true, Ordering::SeqCst);
           cleanup_workers(&mut workers, &stop_flag);
+          cleanup_diarizers(&mut diarizers);
           if !had_started_workers {
             let _ = fs::remove_dir_all(manifest.dir());
           }
@@ -288,9 +407,12 @@ impl Recorder {
       manifest,
       tracks,
       workers,
+      diarizers,
       started: Instant::now(),
       stop_flag,
       stopped: false,
+      live_split_enabled,
+      warning,
     })
   }
 
@@ -308,6 +430,14 @@ impl Recorder {
 
   pub fn tracks(&self) -> &[TrackInfo] {
     &self.tracks
+  }
+
+  pub fn live_split_enabled(&self) -> bool {
+    self.live_split_enabled
+  }
+
+  pub fn warning(&self) -> Option<&str> {
+    self.warning.as_deref()
   }
 
   pub fn stop(&mut self) -> Result<()> {
@@ -338,6 +468,11 @@ impl Recorder {
         && let Err(error) = child.wait()
       {
         first_error.get_or_insert_with(|| anyhow!("wait for parec failed: {error}"));
+      }
+    }
+    for handle in self.diarizers.drain(..) {
+      if handle.join().is_err() {
+        first_error.get_or_insert_with(|| anyhow!("diarizer thread panicked"));
       }
     }
     if let Err(error) = self.manifest.flush() {
@@ -405,6 +540,108 @@ fn cleanup_workers(workers: &mut [Worker], stop_flag: &Arc<AtomicBool>) {
       let _ = child.wait();
     }
   }
+}
+
+fn init_live_embedder(
+  options: &RecorderOptions,
+) -> (Option<Arc<dyn SpeakerEmbedder>>, Option<String>) {
+  if !options.live_split {
+    return (None, None);
+  }
+  let model_path = options
+    .speaker_model_path
+    .clone()
+    .unwrap_or_else(default_model_path);
+  match SherpaSpeakerEmbedder::load(&model_path, 2) {
+    Ok(embedder) => (Some(Arc::new(embedder)), None),
+    Err(error) => (
+      None,
+      Some(format!(
+        "live speaker splitting disabled: {error:#} (model: {})",
+        model_path.display()
+      )),
+    ),
+  }
+}
+
+fn diarizer_queue_capacity(spec: &SampleSpec, frame_ms: u32) -> usize {
+  let frame_bytes = spec
+    .frames_for_ms(frame_ms)
+    .max(1)
+    .saturating_mul(spec.block_align() as u64)
+    .max(1);
+  let target = (DIARIZER_QUEUE_MAX_BYTES as u64 / frame_bytes) as usize;
+  target.clamp(16, 1024)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_diarizer(
+  spec: SampleSpec,
+  frame_ms: u32,
+  embedder: Arc<dyn SpeakerEmbedder>,
+  manifest: Arc<ManifestStore>,
+  track_index: usize,
+  track_id: String,
+  shared: Arc<TrackShared>,
+) -> Result<(SyncSender<DiarEvent>, JoinHandle<()>)> {
+  let capacity = diarizer_queue_capacity(&spec, frame_ms);
+  let (sender, receiver) = sync_channel::<DiarEvent>(capacity);
+  let shared_for_panic = shared.clone();
+  let handle = thread::Builder::new()
+    .name(format!("track-diarizer-{track_index}"))
+    .spawn(move || {
+      let shared_for_run = shared;
+      let outcome = catch_unwind(AssertUnwindSafe(move || -> Result<()> {
+        let mut splitter = LiveSplitter::new(
+          spec,
+          frame_ms,
+          embedder,
+          manifest,
+          track_index,
+          track_id,
+          shared_for_run.clone(),
+          DiarizationConfig::default(),
+        );
+        run_diarizer(receiver, &mut splitter, &shared_for_run)
+      }));
+      match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+          shared_for_panic.set_problem(format!("live splitting stopped: {error:#}"));
+        }
+        Err(payload) => {
+          shared_for_panic.set_problem(format!(
+            "diarizer thread panicked: {}",
+            panic_message(payload)
+          ));
+        }
+      }
+    })
+    .context("spawn diarizer thread")?;
+  Ok((sender, handle))
+}
+
+fn cleanup_diarizers(diarizers: &mut Vec<JoinHandle<()>>) {
+  for handle in diarizers.drain(..) {
+    let _ = handle.join();
+  }
+}
+
+fn run_diarizer(
+  receiver: Receiver<DiarEvent>,
+  splitter: &mut LiveSplitter,
+  shared: &TrackShared,
+) -> Result<()> {
+  while let Ok(event) = receiver.recv() {
+    let result = match event {
+      DiarEvent::Frame(frame) => splitter.push_frame(frame),
+      DiarEvent::SegmentClosed => splitter.end_segment(),
+    };
+    if let Err(error) = result {
+      shared.set_problem(format!("live splitting error: {error:#}"));
+    }
+  }
+  splitter.end_segment()
 }
 
 fn build_parec_command(device: &Device, spec: &SampleSpec) -> Command {
@@ -477,6 +714,7 @@ struct TrackWorkerState<'a> {
   active_chunk: Option<ActiveChunk>,
   limits: ChunkLimits,
   last_progress_update: Instant,
+  diarizer: Option<SyncSender<DiarEvent>>,
 }
 
 impl<'a> TrackWorkerState<'a> {
@@ -491,6 +729,7 @@ impl<'a> TrackWorkerState<'a> {
     vad_config: &VadConfig,
     limits: ChunkLimits,
     detector: Box<dyn SpeechDetector>,
+    diarizer: Option<SyncSender<DiarEvent>>,
   ) -> Result<Self> {
     let frame_samples = ((spec.rate as u64 * vad_config.frame_ms as u64) + 500) / 1000;
     Ok(Self {
@@ -507,6 +746,7 @@ impl<'a> TrackWorkerState<'a> {
       active_chunk: None,
       limits,
       last_progress_update: Instant::now(),
+      diarizer,
     })
   }
 
@@ -581,6 +821,7 @@ impl<'a> TrackWorkerState<'a> {
       }
       GateDecision::Close { frames } => {
         self.write_gate_frames(frames)?;
+        self.send_diarizer_event(DiarEvent::SegmentClosed);
         if let Some(chunk) = self.active_chunk.take() {
           self.finish_chunk(chunk)?;
         }
@@ -590,17 +831,43 @@ impl<'a> TrackWorkerState<'a> {
     Ok(())
   }
 
+  fn send_diarizer_event(&mut self, event: DiarEvent) {
+    let Some(sender) = self.diarizer.as_ref() else {
+      return;
+    };
+    match sender.try_send(event) {
+      Ok(()) => {}
+      Err(TrySendError::Full(_)) => {
+        self
+          .shared
+          .set_problem("live splitting queue full; interventions may be incomplete");
+        self.diarizer = None;
+      }
+      Err(TrySendError::Disconnected(_)) => {
+        self
+          .shared
+          .set_problem("live splitting stopped; interventions may be incomplete");
+        self.diarizer = None;
+      }
+    }
+  }
+
   fn write_gate_frames(&mut self, frames: Vec<GateFrame>) -> Result<()> {
     for frame in frames {
       self.rotate_if_needed(frame.index, frame.data.len())?;
       self.write_frame_to_active(&frame.data)?;
+      self.send_diarizer_event(DiarEvent::Frame(frame));
     }
     Ok(())
   }
 
   fn finish_active(&mut self) -> Result<()> {
     let flush_decision = self.gate.flush();
+    let already_closed = matches!(&flush_decision, GateDecision::Close { .. });
     self.apply_gate_decision(flush_decision)?;
+    if !already_closed {
+      self.send_diarizer_event(DiarEvent::SegmentClosed);
+    }
     if let Some(chunk) = self.active_chunk.take() {
       self.finish_chunk(chunk)?;
     }
@@ -700,9 +967,10 @@ fn run_track_worker<R: Read>(
   shared: &TrackShared,
   vad_config: &VadConfig,
   stop_flag: &AtomicBool,
+  diarizer: Option<SyncSender<DiarEvent>>,
 ) -> Result<()> {
   let detector = WebrtcVad::new(*spec, vad_config.frame_ms, vad_config.aggressiveness)?;
-  run_track_worker_with_detector(
+  run_track_worker_full(
     reader,
     spec,
     track_index,
@@ -713,11 +981,41 @@ fn run_track_worker<R: Read>(
     stop_flag,
     ChunkLimits::default(),
     Box::new(detector),
+    diarizer,
+  )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn run_track_worker_with_detector<R: Read>(
+  reader: R,
+  spec: &SampleSpec,
+  track_index: usize,
+  track_id: &str,
+  manifest: &ManifestStore,
+  shared: &TrackShared,
+  vad_config: &VadConfig,
+  stop_flag: &AtomicBool,
+  limits: ChunkLimits,
+  detector: Box<dyn SpeechDetector>,
+) -> Result<()> {
+  run_track_worker_full(
+    reader,
+    spec,
+    track_index,
+    track_id,
+    manifest,
+    shared,
+    vad_config,
+    stop_flag,
+    limits,
+    detector,
+    None,
   )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_track_worker_with_detector<R: Read>(
+fn run_track_worker_full<R: Read>(
   mut reader: R,
   spec: &SampleSpec,
   track_index: usize,
@@ -728,6 +1026,7 @@ fn run_track_worker_with_detector<R: Read>(
   stop_flag: &AtomicBool,
   limits: ChunkLimits,
   detector: Box<dyn SpeechDetector>,
+  diarizer: Option<SyncSender<DiarEvent>>,
 ) -> Result<()> {
   spec.validate()?;
   vad_config.validate()?;
@@ -758,6 +1057,7 @@ fn run_track_worker_with_detector<R: Read>(
     vad_config,
     limits,
     detector,
+    diarizer,
   )?;
   let mut pending: Vec<u8> = Vec::with_capacity(pending_capacity);
   let mut read_buffer = vec![0u8; READ_BUFFER_BYTES];
@@ -1253,6 +1553,7 @@ mod tests {
       &vad,
       limits,
       Box::new(NonZeroDetector),
+      None,
     )
     .unwrap();
     state.push_frame(s16_frame(8192, 320)).unwrap();
@@ -1404,6 +1705,7 @@ mod tests {
         &vad,
         limits,
         Box::new(NonZeroDetector),
+        None,
       )
       .unwrap();
       state.push_frame(s16_frame(8192, 320)).unwrap();
@@ -1419,5 +1721,119 @@ mod tests {
     assert_eq!(fs::read(&path).unwrap().len(), 44 + 640);
     assert_eq!(shared.state(), TrackState::Idle);
     fs::remove_dir_all(root).unwrap();
+  }
+  #[test]
+  fn missing_model_disables_live_split_with_warning() {
+    let options = RecorderOptions {
+      live_split: true,
+      speaker_model_path: Some(PathBuf::from("/nonexistent/speaker-model.onnx")),
+    };
+    let (embedder, warning) = init_live_embedder(&options);
+    assert!(embedder.is_none());
+    let warning = warning.expect("warning expected");
+    assert!(warning.contains("disabled"), "warning={warning}");
+    let options = RecorderOptions {
+      live_split: false,
+      speaker_model_path: None,
+    };
+    let (embedder, warning) = init_live_embedder(&options);
+    assert!(embedder.is_none());
+    assert!(warning.is_none());
+  }
+
+  #[test]
+  fn diarizer_queue_capacity_is_bounded_by_bytes() {
+    let spec = spec_16k_mono();
+    assert_eq!(diarizer_queue_capacity(&spec, 20), 1024);
+    let big = SampleSpec {
+      format: SampleFormat::Float32Le,
+      channels: 32,
+      rate: 384_000,
+    };
+    assert_eq!(diarizer_queue_capacity(&big, 20), 16);
+  }
+
+  struct ConstantEmbedder;
+  impl SpeakerEmbedder for ConstantEmbedder {
+    fn embed(&self, _samples_16k: &[f32]) -> Result<Vec<f32>> {
+      Ok(vec![1.0, 0.0, 0.0])
+    }
+  }
+
+  #[test]
+  fn raw_worker_feeds_diarizer_channel_and_writes_intervention() {
+    let root = temp_dir("worker-diarizer");
+    let device = device("mic-source", "Camera Mono");
+    let vad = fast_config();
+    let manifest = Arc::new(
+      ManifestStore::create(&root, std::slice::from_ref(&device), started_time(), &vad).unwrap(),
+    );
+    let track_id = manifest.snapshot().tracks[0].id.clone();
+    let shared = Arc::new(TrackShared::new());
+    let embedder: Arc<dyn SpeakerEmbedder> = Arc::new(ConstantEmbedder);
+    let (sender, handle) = spawn_diarizer(
+      spec_16k_mono(),
+      vad.frame_ms,
+      embedder,
+      manifest.clone(),
+      0,
+      track_id.clone(),
+      shared.clone(),
+    )
+    .unwrap();
+    let stop_flag = AtomicBool::new(true);
+    let mut pcm = Vec::new();
+    for _ in 0..20 {
+      pcm.extend_from_slice(&s16_frame(8192, 320));
+    }
+    run_track_worker_with_diarizer_for_test(
+      Cursor::new(pcm),
+      &spec_16k_mono(),
+      &manifest,
+      &shared,
+      &vad,
+      &stop_flag,
+      Some(sender),
+    )
+    .unwrap();
+    handle.join().unwrap();
+    let snapshot = manifest.snapshot();
+    assert_eq!(snapshot.tracks[0].chunks.len(), 1);
+    assert!(snapshot.tracks[0].chunks[0].finalized);
+    assert_eq!(snapshot.tracks[0].interventions.len(), 1);
+    let intervention = &snapshot.tracks[0].interventions[0];
+    assert_eq!(intervention.speaker, "S1");
+    assert!(intervention.finalized);
+    assert!(intervention.confidence.is_none());
+    let path = manifest.dir().join(&intervention.file);
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(&bytes[0..4], b"RIFF");
+    assert_eq!(bytes.len(), 44 + intervention.data_bytes as usize);
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn run_track_worker_with_diarizer_for_test<R: Read>(
+    reader: R,
+    spec: &SampleSpec,
+    manifest: &Arc<ManifestStore>,
+    shared: &Arc<TrackShared>,
+    vad_config: &VadConfig,
+    stop_flag: &AtomicBool,
+    diarizer: Option<SyncSender<DiarEvent>>,
+  ) -> Result<()> {
+    run_track_worker_full(
+      reader,
+      spec,
+      0,
+      &manifest.snapshot().tracks[0].id,
+      manifest,
+      shared,
+      vad_config,
+      stop_flag,
+      ChunkLimits::default(),
+      Box::new(NonZeroDetector),
+      diarizer,
+    )
   }
 }

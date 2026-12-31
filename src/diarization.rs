@@ -1,0 +1,969 @@
+use crate::pulse::SampleSpec;
+use crate::recorder::TrackShared;
+use crate::session::{InterventionManifest, ManifestStore};
+use crate::vad::{GateFrame, resample_frame_16k_mono};
+use crate::wav::WavChunkWriter;
+use anyhow::{Context, Result, anyhow, bail};
+use sherpa_onnx::{SpeakerEmbeddingExtractor, SpeakerEmbeddingExtractorConfig};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub const DEFAULT_MODEL_PATH: &str = "models/nemo_en_titanet_small.onnx";
+pub const MODEL_ENV: &str = "DNOTETAKER_SPEAKER_MODEL";
+
+pub const PAUSE_SPLIT_MS: u64 = 200;
+pub const MIN_TURN_MS: u64 = 300;
+pub const MERGE_GAP_MS: u64 = 1000;
+pub const PAD_MS: u64 = 40;
+pub const MAX_ISLAND_MS: u64 = 10_000;
+pub const MAX_INTERVENTION_MS: u64 = 300_000;
+pub const MAX_INTERVENTION_BYTES: u64 = 256 * 1024 * 1024;
+pub const THRESHOLD_ID: f32 = 0.60;
+pub const THRESHOLD_NEW: f32 = 0.45;
+
+pub fn default_model_path() -> PathBuf {
+  std::env::var_os(MODEL_ENV)
+    .map(PathBuf::from)
+    .unwrap_or_else(|| PathBuf::from(DEFAULT_MODEL_PATH))
+}
+
+#[derive(Debug, Clone)]
+pub struct DiarizationConfig {
+  pub pause_split_ms: u64,
+  pub min_turn_ms: u64,
+  pub merge_gap_ms: u64,
+  pub pad_ms: u64,
+  pub max_island_ms: u64,
+  pub max_intervention_ms: u64,
+  pub max_intervention_bytes: u64,
+  pub threshold_id: f32,
+  pub threshold_new: f32,
+  pub max_prototypes: usize,
+  pub max_speakers: usize,
+  pub max_island_bytes: usize,
+}
+
+impl Default for DiarizationConfig {
+  fn default() -> Self {
+    Self {
+      pause_split_ms: PAUSE_SPLIT_MS,
+      min_turn_ms: MIN_TURN_MS,
+      merge_gap_ms: MERGE_GAP_MS,
+      pad_ms: PAD_MS,
+      max_island_ms: MAX_ISLAND_MS,
+      max_intervention_ms: MAX_INTERVENTION_MS,
+      max_intervention_bytes: MAX_INTERVENTION_BYTES,
+      threshold_id: THRESHOLD_ID,
+      threshold_new: THRESHOLD_NEW,
+      max_prototypes: 8,
+      max_speakers: 16,
+      max_island_bytes: 16 * 1024 * 1024,
+    }
+  }
+}
+
+pub trait SpeakerEmbedder: Send + Sync {
+  fn embed(&self, samples_16k: &[f32]) -> Result<Vec<f32>>;
+}
+
+pub struct SherpaSpeakerEmbedder {
+  extractor: Mutex<SpeakerEmbeddingExtractor>,
+}
+
+impl SherpaSpeakerEmbedder {
+  pub fn load(model_path: &Path, num_threads: i32) -> Result<Self> {
+    if !model_path.is_file() {
+      bail!("speaker model not found: {}", model_path.display());
+    }
+    let model = model_path
+      .to_str()
+      .ok_or_else(|| {
+        anyhow!(
+          "speaker model path is not valid UTF-8: {}",
+          model_path.display()
+        )
+      })?
+      .to_string();
+    let config = SpeakerEmbeddingExtractorConfig {
+      model: Some(model),
+      num_threads,
+      debug: false,
+      provider: Some("cpu".to_string()),
+    };
+    let extractor = SpeakerEmbeddingExtractor::create(&config)
+      .ok_or_else(|| anyhow!("failed to load speaker model {}", model_path.display()))?;
+    Ok(Self {
+      extractor: Mutex::new(extractor),
+    })
+  }
+}
+
+impl SpeakerEmbedder for SherpaSpeakerEmbedder {
+  fn embed(&self, samples_16k: &[f32]) -> Result<Vec<f32>> {
+    if samples_16k.is_empty() {
+      bail!("empty audio for speaker embedding");
+    }
+    let extractor = self
+      .extractor
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let stream = extractor
+      .create_stream()
+      .ok_or_else(|| anyhow!("failed to create speaker embedding stream"))?;
+    stream.accept_waveform(16_000, samples_16k);
+    stream.input_finished();
+    if !extractor.is_ready(&stream) {
+      bail!("not enough audio for speaker embedding");
+    }
+    let embedding = extractor
+      .compute(&stream)
+      .ok_or_else(|| anyhow!("speaker embedding extraction failed"))?;
+    normalize_embedding(embedding)
+  }
+}
+
+fn normalize_embedding(mut embedding: Vec<f32>) -> Result<Vec<f32>> {
+  let norm = embedding.iter().map(|v| v * v).sum::<f32>().sqrt();
+  if !norm.is_finite() || norm <= 1e-9 {
+    bail!("speaker embedding has invalid norm");
+  }
+  for value in &mut embedding {
+    *value /= norm;
+  }
+  Ok(embedding)
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+  if a.len() != b.len() {
+    return -1.0;
+  }
+  a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+fn frames_for_ms(ms: u64, frame_ms: u32) -> usize {
+  (((ms + frame_ms as u64 / 2) / frame_ms as u64).max(1)) as usize
+}
+
+fn frames_to_ms(frame_index: u64, frame_samples: u64, rate: u32) -> u64 {
+  frame_index
+    .saturating_mul(frame_samples)
+    .saturating_mul(1000)
+    / rate as u64
+}
+
+fn bytes_to_ms(data_bytes: u64, spec: &SampleSpec) -> u64 {
+  let frames = data_bytes / spec.block_align() as u64;
+  frames.saturating_mul(1000) / spec.rate as u64
+}
+
+#[derive(Clone)]
+struct FrameSamples {
+  frame: GateFrame,
+  samples: Vec<f32>,
+}
+
+struct SpeakerCluster {
+  label: String,
+  prototypes: Vec<Vec<f32>>,
+}
+
+#[derive(Debug, Clone)]
+pub enum DiarEvent {
+  Frame(GateFrame),
+  SegmentClosed,
+}
+
+struct ActiveTurn {
+  label: String,
+  confidence: Option<f64>,
+  uncertain: bool,
+  writer: WavChunkWriter,
+  manifest_index: Option<usize>,
+}
+
+pub struct LiveSplitter {
+  spec: SampleSpec,
+  frame_ms: u32,
+  frame_samples: u64,
+  config: DiarizationConfig,
+  embedder: Arc<dyn SpeakerEmbedder>,
+  manifest: Arc<ManifestStore>,
+  track_index: usize,
+  track_id: String,
+  track_dir: PathBuf,
+  shared: Arc<TrackShared>,
+  clusters: Vec<SpeakerCluster>,
+  current_turn: Option<ActiveTurn>,
+  island: Vec<FrameSamples>,
+  island_speech_frames: usize,
+  island_bytes: usize,
+  trailing_non_speech: Vec<FrameSamples>,
+  gap_before_island: VecDeque<FrameSamples>,
+  gap_buffer: VecDeque<FrameSamples>,
+  next_turn_number: u64,
+}
+
+impl LiveSplitter {
+  #[allow(clippy::too_many_arguments)]
+  pub fn new(
+    spec: SampleSpec,
+    frame_ms: u32,
+    embedder: Arc<dyn SpeakerEmbedder>,
+    manifest: Arc<ManifestStore>,
+    track_index: usize,
+    track_id: String,
+    shared: Arc<TrackShared>,
+    config: DiarizationConfig,
+  ) -> Self {
+    let frame_samples = spec.frames_for_ms(frame_ms).max(1);
+    let track_dir = manifest.dir().join(&track_id);
+    Self {
+      spec,
+      frame_ms,
+      frame_samples,
+      config,
+      embedder,
+      manifest,
+      track_index,
+      track_id,
+      track_dir,
+      shared,
+      clusters: Vec::new(),
+      current_turn: None,
+      island: Vec::new(),
+      island_speech_frames: 0,
+      island_bytes: 0,
+      trailing_non_speech: Vec::new(),
+      gap_before_island: VecDeque::new(),
+      gap_buffer: VecDeque::new(),
+      next_turn_number: 1,
+    }
+  }
+
+  fn pause_split_frames(&self) -> usize {
+    frames_for_ms(self.config.pause_split_ms, self.frame_ms)
+  }
+
+  fn min_turn_frames(&self) -> usize {
+    frames_for_ms(self.config.min_turn_ms, self.frame_ms)
+  }
+
+  fn pad_frames(&self) -> usize {
+    ((self.config.pad_ms + self.frame_ms as u64 / 2) / self.frame_ms as u64) as usize
+  }
+
+  fn max_island_frames(&self) -> usize {
+    frames_for_ms(self.config.max_island_ms, self.frame_ms)
+  }
+
+  fn max_gap_frames(&self) -> usize {
+    frames_for_ms(self.config.merge_gap_ms, self.frame_ms) + self.pad_frames() * 2 + 4
+  }
+
+  fn frame_to_samples16k(&self, frame: &GateFrame) -> Result<Vec<f32>> {
+    let samples = resample_frame_16k_mono(self.spec, self.frame_ms, &frame.data)?;
+    Ok(samples.into_iter().map(|s| s as f32 / 32_768.0).collect())
+  }
+
+  pub fn push_frame(&mut self, frame: GateFrame) -> Result<()> {
+    let samples = self.frame_to_samples16k(&frame)?;
+    let entry = FrameSamples { frame, samples };
+    if entry.frame.is_speech {
+      if self.island.is_empty() {
+        self.gap_before_island = std::mem::take(&mut self.gap_buffer);
+        self.island.clear();
+        self.island_bytes = 0;
+        self.island_speech_frames = 1;
+      } else {
+        if !self.trailing_non_speech.is_empty() {
+          let trailing = std::mem::take(&mut self.trailing_non_speech);
+          for buffered in trailing {
+            self.island_bytes += buffered.frame.data.len();
+            self.island.push(buffered);
+          }
+        }
+        self.island_speech_frames += 1;
+      }
+      self.island_bytes += entry.frame.data.len();
+      self.island.push(entry);
+      if self.island.len() >= self.max_island_frames()
+        || self.island_bytes >= self.config.max_island_bytes
+      {
+        self.flush_island_block()?;
+      }
+    } else if !self.island.is_empty() {
+      self.trailing_non_speech.push(entry);
+      if self.trailing_non_speech.len() >= self.pause_split_frames() {
+        self.finish_island_from_pause()?;
+      }
+    } else {
+      self.gap_buffer.push_back(entry);
+      let max_gap = self.max_gap_frames();
+      while self.gap_buffer.len() > max_gap {
+        self.gap_buffer.pop_front();
+      }
+    }
+    Ok(())
+  }
+
+  fn finish_island_from_pause(&mut self) -> Result<()> {
+    let trailing = std::mem::take(&mut self.trailing_non_speech);
+    let island = std::mem::take(&mut self.island);
+    self.island_bytes = 0;
+    let speech_frames = std::mem::take(&mut self.island_speech_frames);
+    let gap_before = std::mem::take(&mut self.gap_before_island);
+    let result = self.process_island(island, speech_frames, gap_before);
+    self.gap_buffer = trailing.into();
+    result
+  }
+
+  fn flush_island_block(&mut self) -> Result<()> {
+    let island = std::mem::take(&mut self.island);
+    self.island_bytes = 0;
+    let speech_frames = std::mem::take(&mut self.island_speech_frames);
+    let gap_before = std::mem::take(&mut self.gap_before_island);
+    self.trailing_non_speech.clear();
+    self.process_island(island, speech_frames, gap_before)
+  }
+
+  pub fn end_segment(&mut self) -> Result<()> {
+    if !self.island.is_empty() {
+      let trailing = std::mem::take(&mut self.trailing_non_speech);
+      let island = std::mem::take(&mut self.island);
+      self.island_bytes = 0;
+      let speech_frames = std::mem::take(&mut self.island_speech_frames);
+      let gap_before = std::mem::take(&mut self.gap_before_island);
+      let result = self.process_island(island, speech_frames, gap_before);
+      self.gap_buffer = trailing.into();
+      result?;
+    }
+    let pad = self.pad_frames();
+    let trailing_pad: Vec<GateFrame> = self
+      .gap_buffer
+      .iter()
+      .take(pad)
+      .map(|entry| entry.frame.clone())
+      .collect();
+    self.finalize_current_turn(trailing_pad)?;
+    self.gap_buffer.clear();
+    self.trailing_non_speech.clear();
+    self.gap_before_island.clear();
+    self.island.clear();
+    self.island_speech_frames = 0;
+    Ok(())
+  }
+
+  fn assign_speaker(&mut self, embedding: Vec<f32>) -> (String, Option<f64>, bool) {
+    let embedding = match normalize_embedding(embedding) {
+      Ok(embedding) => embedding,
+      Err(_) => return ("U".to_string(), None, true),
+    };
+    let mut best_score = -2.0f32;
+    let mut best_index = None;
+    if !self.clusters.is_empty() && self.clusters[0].prototypes[0].len() != embedding.len() {
+      return ("U".to_string(), None, true);
+    }
+    for (index, cluster) in self.clusters.iter().enumerate() {
+      for prototype in &cluster.prototypes {
+        let score = cosine(&embedding, prototype);
+        if score > best_score {
+          best_score = score;
+          best_index = Some(index);
+        }
+      }
+    }
+    if let Some(index) = best_index
+      && best_score >= self.config.threshold_id
+    {
+      let label = self.clusters[index].label.clone();
+      if self.clusters[index].prototypes.len() < self.config.max_prototypes && best_score < 0.95 {
+        self.clusters[index].prototypes.push(embedding);
+      }
+      return (label, Some(best_score as f64), false);
+    }
+    if let Some(index) = best_index
+      && best_score >= self.config.threshold_new
+    {
+      let label = self.clusters[index].label.clone();
+      return (label, Some(best_score as f64), true);
+    }
+    if self.clusters.len() >= self.config.max_speakers {
+      return ("U".to_string(), Some(best_score as f64), true);
+    }
+    let label = format!("S{}", self.clusters.len() + 1);
+    self.clusters.push(SpeakerCluster {
+      label: label.clone(),
+      prototypes: vec![embedding],
+    });
+    (label, None, false)
+  }
+
+  fn process_island(
+    &mut self,
+    island: Vec<FrameSamples>,
+    speech_frames: usize,
+    gap_before: VecDeque<FrameSamples>,
+  ) -> Result<()> {
+    if island.is_empty() {
+      return Ok(());
+    }
+    if speech_frames < self.min_turn_frames() {
+      return Ok(());
+    }
+
+    let samples: Vec<f32> = island
+      .iter()
+      .flat_map(|frame| frame.samples.iter().copied())
+      .collect();
+    let (label, confidence, uncertain) = match self.embedder.embed(&samples) {
+      Ok(embedding) => self.assign_speaker(embedding),
+      Err(error) => {
+        self
+          .shared
+          .set_problem(format!("live splitting embedding failed: {error:#}"));
+        ("U".to_string(), None, true)
+      }
+    };
+
+    let gap_duration_ms = gap_before.len() as u64 * self.frame_ms as u64;
+    let can_merge = self
+      .current_turn
+      .as_ref()
+      .is_some_and(|turn| turn.label == label)
+      && gap_duration_ms <= self.config.merge_gap_ms;
+    if can_merge {
+      let mut frames: Vec<GateFrame> = gap_before
+        .into_iter()
+        .map(|entry| entry.frame)
+        .chain(island.into_iter().map(|entry| entry.frame))
+        .collect();
+      while !frames.is_empty() {
+        self.write_turn_frames(&mut frames)?;
+      }
+      return Ok(());
+    }
+
+    let gap: Vec<FrameSamples> = gap_before.into_iter().collect();
+    let pad = self.pad_frames();
+    let trailing_n = pad.min(gap.len());
+    let remaining = gap.len() - trailing_n;
+    let leading_n = pad.min(remaining);
+    let leading_start = gap.len() - leading_n;
+    let trailing_pad: Vec<GateFrame> = gap[..trailing_n]
+      .iter()
+      .map(|entry| entry.frame.clone())
+      .collect();
+    let leading_pad: Vec<GateFrame> = gap[leading_start..]
+      .iter()
+      .map(|entry| entry.frame.clone())
+      .collect();
+
+    self.finalize_current_turn(trailing_pad)?;
+    let mut frames: Vec<GateFrame> = leading_pad
+      .into_iter()
+      .chain(island.into_iter().map(|entry| entry.frame))
+      .collect();
+    self.start_turn(label, confidence, uncertain, &mut frames)?;
+    Ok(())
+  }
+
+  fn start_turn(
+    &mut self,
+    label: String,
+    confidence: Option<f64>,
+    uncertain: bool,
+    frames: &mut Vec<GateFrame>,
+  ) -> Result<()> {
+    if frames.is_empty() {
+      return Ok(());
+    }
+    let first_index = frames[0].index;
+    let start_ms = frames_to_ms(first_index, self.frame_samples, self.spec.rate);
+    let filename = format!(
+      "{:06}_{}_{:09}ms.wav",
+      self.next_turn_number, label, start_ms
+    );
+    let relative = format!("{}/interventions/{}", self.track_id, filename);
+    let directory = self.track_dir.join("interventions");
+    std::fs::create_dir_all(&directory)
+      .with_context(|| format!("create interventions directory {}", directory.display()))?;
+    let path = directory.join(&filename);
+    let writer = WavChunkWriter::create(&path, self.spec)?;
+    let manifest_index = match self.manifest.add_intervention(
+      self.track_index,
+      InterventionManifest {
+        file: relative,
+        speaker: label.clone(),
+        start_ms,
+        duration_ms: None,
+        data_bytes: 0,
+        finalized: false,
+        confidence,
+        uncertain,
+      },
+    ) {
+      Ok(index) => Some(index),
+      Err(error) => {
+        self
+          .shared
+          .set_problem(format!("manifest update failed: {error:#}"));
+        None
+      }
+    };
+    self.next_turn_number += 1;
+    self.shared.intervention_opened();
+    self.current_turn = Some(ActiveTurn {
+      label,
+      confidence,
+      uncertain,
+      writer,
+      manifest_index,
+    });
+    self.write_turn_frames(frames)
+  }
+
+  fn write_turn_frames(&mut self, frames: &mut Vec<GateFrame>) -> Result<()> {
+    while let Some(frame) = frames.first() {
+      let should_rotate = match self.current_turn.as_ref() {
+        Some(turn) => {
+          let next_bytes = turn.writer.data_bytes() + frame.data.len() as u64;
+          bytes_to_ms(next_bytes, &self.spec) > self.config.max_intervention_ms
+            || next_bytes > self.config.max_intervention_bytes
+        }
+        None => bail!("intervention write without active turn"),
+      };
+      if should_rotate {
+        let old = self.current_turn.take().expect("turn exists");
+        let label = old.label.clone();
+        let confidence = old.confidence;
+        let uncertain = old.uncertain;
+        self.finish_turn_writer(old)?;
+        let mut first = vec![frames.remove(0)];
+        self.start_turn(label, confidence, uncertain, &mut first)?;
+        continue;
+      }
+      let frame = frames.remove(0);
+      self.write_frame_to_turn(frame)?;
+    }
+    Ok(())
+  }
+
+  fn write_frame_to_turn(&mut self, frame: GateFrame) -> Result<()> {
+    let turn = self
+      .current_turn
+      .as_mut()
+      .ok_or_else(|| anyhow!("intervention frame without active turn"))?;
+    turn.writer.write_pcm(&frame.data)?;
+    Ok(())
+  }
+
+  fn finish_turn_writer(&mut self, turn: ActiveTurn) -> Result<()> {
+    let data_bytes = turn.writer.finish()?;
+    let duration_ms = bytes_to_ms(data_bytes, &self.spec);
+    if let Some(index) = turn.manifest_index
+      && let Err(error) =
+        self
+          .manifest
+          .finish_intervention(self.track_index, index, duration_ms, data_bytes)
+    {
+      self
+        .shared
+        .set_problem(format!("manifest update failed: {error:#}"));
+    }
+    self.shared.intervention_finished();
+    Ok(())
+  }
+
+  fn finalize_current_turn(&mut self, trailing_pad: Vec<GateFrame>) -> Result<()> {
+    if self.current_turn.is_none() {
+      return Ok(());
+    }
+    if !trailing_pad.is_empty() {
+      let mut frames = trailing_pad;
+      self.write_turn_frames(&mut frames)?;
+    }
+    if let Some(turn) = self.current_turn.take() {
+      self.finish_turn_writer(turn)?;
+    }
+    Ok(())
+  }
+}
+
+impl Drop for LiveSplitter {
+  fn drop(&mut self) {
+    if !std::thread::panicking() {
+      let _ = self.end_segment();
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::pulse::{Device, DeviceKind, SampleFormat, SampleSpec};
+  use crate::session::ManifestStore;
+  use crate::vad::VadConfig;
+  use chrono::{Local, TimeZone};
+  use std::fs;
+  use std::sync::atomic::{AtomicU64, Ordering};
+
+  static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+  fn temp_root(tag: &str) -> PathBuf {
+    let n = NEXT_TEMP.fetch_add(1, Ordering::SeqCst);
+    let path = std::env::temp_dir().join(format!(
+      "dnotetaker-diar-{}-{}-{}",
+      std::process::id(),
+      tag,
+      n
+    ));
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(&path).unwrap();
+    path
+  }
+
+  fn spec() -> SampleSpec {
+    SampleSpec {
+      format: SampleFormat::S16Le,
+      channels: 1,
+      rate: 16_000,
+    }
+  }
+
+  fn manifest_for(root: &Path) -> (Arc<ManifestStore>, String) {
+    let device = Device {
+      name: "mic".to_string(),
+      description: "Mic".to_string(),
+      kind: DeviceKind::Input,
+      sample_spec: Some(spec()),
+      raw_sample_spec: "s16le 1ch 16000Hz".to_string(),
+      is_virtual_sink: false,
+    };
+    let started = Local
+      .with_ymd_and_hms(2026, 12, 31, 14, 5, 9)
+      .single()
+      .unwrap();
+    let store = ManifestStore::create(root, &[device], started, &VadConfig::default()).unwrap();
+    let track_id = store.snapshot().tracks[0].id.clone();
+    (Arc::new(store), track_id)
+  }
+
+  struct BucketEmbedder;
+  impl SpeakerEmbedder for BucketEmbedder {
+    fn embed(&self, samples_16k: &[f32]) -> Result<Vec<f32>> {
+      let mean = samples_16k.iter().sum::<f32>() / samples_16k.len() as f32;
+      let bucket = if mean > 0.4 {
+        0
+      } else if mean > 0.2 {
+        1
+      } else {
+        2
+      };
+      let mut v = vec![0.0; 3];
+      v[bucket] = 1.0;
+      Ok(v)
+    }
+  }
+
+  struct FailingEmbedder;
+  impl SpeakerEmbedder for FailingEmbedder {
+    fn embed(&self, _samples_16k: &[f32]) -> Result<Vec<f32>> {
+      bail!("synthetic embedder failure")
+    }
+  }
+
+  struct SequenceEmbedder {
+    vectors: Mutex<Vec<Vec<f32>>>,
+  }
+  impl SpeakerEmbedder for SequenceEmbedder {
+    fn embed(&self, _samples_16k: &[f32]) -> Result<Vec<f32>> {
+      let mut vectors = self.vectors.lock().unwrap();
+      if vectors.is_empty() {
+        bail!("no more vectors");
+      }
+      Ok(vectors.remove(0))
+    }
+  }
+
+  fn frame(index: u64, amplitude: f32, is_speech: bool) -> GateFrame {
+    let sample = (amplitude.clamp(-1.0, 1.0) * 32_767.0) as i16;
+    let mut data = Vec::with_capacity(640);
+    for _ in 0..320 {
+      data.extend_from_slice(&sample.to_le_bytes());
+    }
+    GateFrame {
+      index,
+      data,
+      is_speech,
+    }
+  }
+
+  #[test]
+  fn splits_three_speakers_merges_same_speaker_gap_and_writes_manifest() {
+    let root = temp_root("three");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let config = DiarizationConfig::default();
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      Arc::new(BucketEmbedder),
+      manifest.clone(),
+      0,
+      track_id.clone(),
+      shared.clone(),
+      config,
+    );
+    let mut index = 0u64;
+    for _ in 0..10 {
+      splitter.push_frame(frame(index, 0.0, false)).unwrap();
+      index += 1;
+    }
+    for _ in 0..20 {
+      splitter.push_frame(frame(index, 0.6, true)).unwrap();
+      index += 1;
+    }
+    for _ in 0..10 {
+      splitter.push_frame(frame(index, 0.0, false)).unwrap();
+      index += 1;
+    }
+    for _ in 0..20 {
+      splitter.push_frame(frame(index, 0.3, true)).unwrap();
+      index += 1;
+    }
+    for _ in 0..15 {
+      splitter.push_frame(frame(index, 0.0, false)).unwrap();
+      index += 1;
+    }
+    for _ in 0..15 {
+      splitter.push_frame(frame(index, 0.1, true)).unwrap();
+      index += 1;
+    }
+    for _ in 0..13 {
+      splitter.push_frame(frame(index, 0.0, false)).unwrap();
+      index += 1;
+    }
+    for _ in 0..15 {
+      splitter.push_frame(frame(index, 0.1, true)).unwrap();
+      index += 1;
+    }
+    for _ in 0..5 {
+      splitter.push_frame(frame(index, 0.0, false)).unwrap();
+      index += 1;
+    }
+    splitter.end_segment().unwrap();
+
+    let snapshot = manifest.snapshot();
+    let interventions = &snapshot.tracks[0].interventions;
+    assert_eq!(
+      interventions.len(),
+      3,
+      "expected S1/S2/S3 turns: {interventions:?}"
+    );
+    assert_eq!(interventions[0].speaker, "S1");
+    assert_eq!(interventions[1].speaker, "S2");
+    assert_eq!(interventions[2].speaker, "S3");
+    assert!(interventions.iter().all(|item| item.finalized));
+    assert!(shared.problem().is_none());
+    assert_eq!(shared.interventions_opened(), 3);
+    assert_eq!(shared.interventions_finished(), 3);
+    for item in interventions {
+      let data = fs::read(manifest.dir().join(&item.file)).unwrap();
+      assert_eq!(&data[0..4], b"RIFF");
+      assert_eq!(data.len(), 44 + item.data_bytes as usize);
+    }
+    // S3 merged two speech islands across a 260 ms gap.
+    assert!(interventions[2].duration_ms.unwrap() >= 600);
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn short_speech_island_is_ignored() {
+    let root = temp_root("short");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      Arc::new(BucketEmbedder),
+      manifest.clone(),
+      0,
+      track_id,
+      shared,
+      DiarizationConfig::default(),
+    );
+    for index in 0..10 {
+      splitter.push_frame(frame(index, 0.6, true)).unwrap();
+    }
+    for index in 10..50 {
+      splitter.push_frame(frame(index, 0.0, false)).unwrap();
+    }
+    splitter.end_segment().unwrap();
+    assert!(manifest.snapshot().tracks[0].interventions.is_empty());
+    assert!(
+      !manifest.dir().join("01-mic/interventions").exists()
+        || fs::read_dir(manifest.dir().join("01-mic/interventions"))
+          .unwrap()
+          .next()
+          .is_none()
+    );
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn speaker_clusters_persist_across_segments_and_create_new_files() {
+    let root = temp_root("segments");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      Arc::new(BucketEmbedder),
+      manifest.clone(),
+      0,
+      track_id,
+      shared,
+      DiarizationConfig::default(),
+    );
+    for _ in 0..20 {
+      splitter.push_frame(frame(0, 0.6, true)).unwrap();
+    }
+    splitter.end_segment().unwrap();
+    for _ in 0..20 {
+      splitter.push_frame(frame(100, 0.6, true)).unwrap();
+    }
+    splitter.end_segment().unwrap();
+    let snapshot = manifest.snapshot();
+    let interventions = &snapshot.tracks[0].interventions;
+    assert_eq!(interventions.len(), 2);
+    assert_eq!(interventions[0].speaker, "S1");
+    assert_eq!(interventions[1].speaker, "S1");
+    assert_ne!(interventions[0].file, interventions[1].file);
+    assert!(interventions[1].start_ms > interventions[0].start_ms);
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn assign_speaker_uses_match_new_and_uncertain_bands() {
+    let root = temp_root("bands");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      Arc::new(BucketEmbedder),
+      manifest,
+      0,
+      track_id,
+      shared,
+      DiarizationConfig::default(),
+    );
+    assert_eq!(splitter.assign_speaker(vec![1.0, 0.0, 0.0]).0, "S1");
+    let (label, confidence, uncertain) = splitter.assign_speaker(vec![0.5, 0.866, 0.0]);
+    assert_eq!(label, "S1");
+    assert!(uncertain);
+    assert!(confidence.unwrap() > 0.45 && confidence.unwrap() < 0.60);
+    let (label, _, uncertain) = splitter.assign_speaker(vec![0.0, 1.0, 0.0]);
+    assert_eq!(label, "S2");
+    assert!(!uncertain);
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn intervention_rotation_splits_long_same_speaker_turn() {
+    let root = temp_root("rotate");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let config = DiarizationConfig {
+      max_intervention_ms: 100,
+      max_intervention_bytes: 1_000_000,
+      ..DiarizationConfig::default()
+    };
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      Arc::new(BucketEmbedder),
+      manifest.clone(),
+      0,
+      track_id,
+      shared.clone(),
+      config,
+    );
+    for index in 0..20 {
+      splitter.push_frame(frame(index, 0.6, true)).unwrap();
+    }
+    splitter.end_segment().unwrap();
+    let snapshot = manifest.snapshot();
+    let interventions = &snapshot.tracks[0].interventions;
+    assert_eq!(interventions.len(), 4);
+    assert!(
+      interventions
+        .iter()
+        .all(|i| i.speaker == "S1" && i.finalized)
+    );
+    assert_eq!(shared.interventions_finished(), 4);
+    for item in interventions {
+      assert!(item.duration_ms.unwrap() <= 100);
+      assert!(manifest.dir().join(&item.file).is_file());
+    }
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn embedding_failure_writes_unassigned_intervention_and_reports_problem() {
+    let root = temp_root("fail");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      Arc::new(FailingEmbedder),
+      manifest.clone(),
+      0,
+      track_id,
+      shared.clone(),
+      DiarizationConfig::default(),
+    );
+    for index in 0..20 {
+      splitter.push_frame(frame(index, 0.6, true)).unwrap();
+    }
+    splitter.end_segment().unwrap();
+    let snapshot = manifest.snapshot();
+    let item = &snapshot.tracks[0].interventions[0];
+    assert_eq!(item.speaker, "U");
+    assert!(item.uncertain);
+    assert!(
+      shared
+        .problem()
+        .unwrap_or_default()
+        .contains("embedding failed")
+    );
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn silent_sequence_writes_nothing() {
+    let root = temp_root("silence");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      Arc::new(SequenceEmbedder {
+        vectors: Mutex::new(vec![]),
+      }),
+      manifest.clone(),
+      0,
+      track_id,
+      shared,
+      DiarizationConfig::default(),
+    );
+    for index in 0..100 {
+      splitter.push_frame(frame(index, 0.0, false)).unwrap();
+    }
+    splitter.end_segment().unwrap();
+    assert!(manifest.snapshot().tracks[0].interventions.is_empty());
+    fs::remove_dir_all(root).unwrap();
+  }
+}
