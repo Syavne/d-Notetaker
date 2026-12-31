@@ -185,6 +185,7 @@ fn main() -> Result<()> {
       "single_island_mint_ms": config.single_island_mint_ms,
       "pending_match_threshold": config.pending_match_threshold,
       "short_assign_floor": config.short_assign_floor,
+      "max_pending_speakers": config.max_pending_speakers,
       "max_prototypes": config.max_prototypes,
       "max_speakers": config.max_speakers,
       "vad_aggressiveness": vad_config.aggressiveness,

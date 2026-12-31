@@ -97,9 +97,10 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   (pause split 200 ms, min turn 300 ms, merge gap 1 s within a VAD segment, pad 40 ms,
   island cap 10 s/16 MiB, intervention rotation 300 s/256 MiB, match 0.55/new 0.45,
   uncertain 0.45–0.55, single-island mint ≥3000 ms or two similar unknown islands
-  totaling ≥1000 ms via pending pool, short unmatched fallback to nearest existing if
-  cosine ≥0.05 else `U`, prototypes max 16, clusters max 64, new speakers confidence
-  `None`). A VAD gate close
+  totaling ≥1000 ms via pending pool (max 8 candidates, match ≥0.45; minting consumes
+  pending candidates matching ≥0.55), short unmatched fallback to nearest existing if
+  cosine ≥0.05 else `U`, prototypes max 16, clusters max 64, new and `U` speakers
+  confidence `None`). A VAD gate close
   always ends the current intervention; same-speaker merging does not cross segments.
   One shared embedder mutex serializes ONNX calls across tracks. Queue overflow/embedding
   failure sets a track problem (first problem retained) but must not interrupt raw

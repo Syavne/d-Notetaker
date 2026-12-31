@@ -466,7 +466,52 @@ impl LiveSplitter {
         true,
       );
     }
-    ("U".to_string(), best_index.map(|_| best_score as f64), true)
+    ("U".to_string(), None, true)
+  }
+
+  /// Consume confidently matching (`>= threshold_id`) pending candidates when
+  /// a cluster is minted so their evidence folds into its prototypes and cannot
+  /// later mint a duplicate. Uncertain-band candidates may be distinct speakers
+  /// and stay pending.
+  fn consume_pending_for_mint(&mut self, prototypes: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    let mut extra = Vec::new();
+    self.pending_speakers.retain(|pending| {
+      let matches = pending.prototypes.iter().any(|candidate| {
+        prototypes
+          .iter()
+          .any(|prototype| cosine(prototype, candidate) >= self.config.threshold_id)
+      });
+      if matches {
+        for prototype in &pending.prototypes {
+          if prototypes.len() + extra.len() < self.config.max_prototypes {
+            extra.push(prototype.clone());
+          }
+        }
+      }
+      !matches
+    });
+    extra
+  }
+
+  fn push_pending(&mut self, pending: PendingSpeaker) {
+    if self.config.max_pending_speakers == 0 {
+      return;
+    }
+    if self.pending_speakers.len() < self.config.max_pending_speakers {
+      self.pending_speakers.push(pending);
+      return;
+    }
+    // Evict the least-developed candidate (fewest islands, then least speech)
+    // so a nearly-ready candidate is not discarded for a fresh short island.
+    if let Some(index) = self
+      .pending_speakers
+      .iter()
+      .enumerate()
+      .min_by_key(|(_, item)| (item.islands, item.duration_ms))
+      .map(|(index, _)| index)
+    {
+      self.pending_speakers[index] = pending;
+    }
   }
 
   fn mint_cluster(&mut self, mut prototypes: Vec<Vec<f32>>) -> Option<String> {
@@ -476,6 +521,8 @@ impl LiveSplitter {
     if prototypes.is_empty() {
       return None;
     }
+    let extra = self.consume_pending_for_mint(&prototypes);
+    prototypes.extend(extra);
     if prototypes.len() > self.config.max_prototypes {
       prototypes.truncate(self.config.max_prototypes);
     }
@@ -535,6 +582,7 @@ impl LiveSplitter {
 
     // Unmatched island: require either a very long single island or repeated
     // mutually-similar unknown islands before minting a new speaker cluster.
+    // `mint_cluster` consumes matching pending candidates to avoid duplicates.
     if self.config.single_island_mint_ms > 0
       && speech_duration_ms >= self.config.single_island_mint_ms
     {
@@ -560,7 +608,7 @@ impl LiveSplitter {
     {
       let pending = &mut self.pending_speakers[index];
       pending.duration_ms = pending.duration_ms.saturating_add(speech_duration_ms);
-      pending.islands += 1;
+      pending.islands = pending.islands.saturating_add(1);
       if pending.prototypes.len() < self.config.max_prototypes {
         pending.prototypes.push(embedding);
       }
@@ -588,17 +636,7 @@ impl LiveSplitter {
       }
       return self.fallback_assignment(best_index, best_score);
     }
-    if self.pending_speakers.len() < self.config.max_pending_speakers {
-      self.pending_speakers.push(pending);
-    } else if let Some(index) = self
-      .pending_speakers
-      .iter()
-      .enumerate()
-      .min_by_key(|(_, item)| item.duration_ms)
-      .map(|(index, _)| index)
-    {
-      self.pending_speakers[index] = pending;
-    }
+    self.push_pending(pending);
     self.fallback_assignment(best_index, best_score)
   }
 
@@ -1249,12 +1287,12 @@ mod tests {
       splitter.push_frame(frame(index, 0.6, true)).unwrap();
     }
     splitter.end_segment().unwrap();
-    // Short island (<1.5 s) that does not match S1 must not mint S2.
+    // Short island (400 ms) that does not match S1 joins a pending candidate.
     for index in 100..120 {
       splitter.push_frame(frame(index, 0.3, true)).unwrap();
     }
     splitter.end_segment().unwrap();
-    // A long unmatched island (>=1.5 s) can mint S2.
+    // A second similar pending island brings the total to >=1 s and mints S2.
     for index in 200..280 {
       splitter.push_frame(frame(index, 0.1, true)).unwrap();
     }
@@ -1267,6 +1305,102 @@ mod tests {
       .map(|item| item.speaker.as_str())
       .collect();
     assert_eq!(speakers, vec!["S1", "U", "S2"]);
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn minting_consumes_matching_pending_candidate() {
+    let root = temp_root("mint-consumes-pending");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let embedder = Arc::new(SequenceEmbedder {
+      vectors: Mutex::new(vec![
+        vec![1.0, 0.0, 0.0, 0.0],
+        vec![0.0, 1.0, 0.0, 0.0],
+        vec![0.0, 0.6, 0.8, 0.0],
+        vec![0.0, 0.9, -0.436, 0.0],
+        vec![0.0, 0.9, -0.436, 0.0],
+      ]),
+    });
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      embedder,
+      manifest.clone(),
+      0,
+      track_id,
+      shared,
+      DiarizationConfig::default(),
+    );
+    let mut index = 0u64;
+    let islands = [20, 20, 160, 20, 20];
+    for frames in islands {
+      for _ in 0..frames {
+        splitter.push_frame(frame(index, 0.6, true)).unwrap();
+        index += 1;
+      }
+      splitter.end_segment().unwrap();
+    }
+
+    let speakers: Vec<String> = manifest.snapshot().tracks[0]
+      .interventions
+      .iter()
+      .map(|item| item.speaker.clone())
+      .collect();
+    // The >=3 s island mints S2 while folding in the pending candidate's
+    // prototype, so later drifted islands match S2 instead of minting S3.
+    assert_eq!(speakers, vec!["S1", "U", "S2", "S2", "S2"]);
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn pending_eviction_keeps_developed_candidate() {
+    let root = temp_root("pending-eviction");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let embedder = Arc::new(SequenceEmbedder {
+      vectors: Mutex::new(vec![
+        vec![1.0, 0.0, 0.0, 0.0],
+        vec![0.0, 1.0, 0.0, 0.0],
+        vec![0.0, 1.0, 0.0, 0.0],
+        vec![0.0, 0.0, 1.0, 0.0],
+        vec![0.0, 0.0, 0.0, 1.0],
+        vec![0.0, 1.0, 0.0, 0.0],
+      ]),
+    });
+    let config = DiarizationConfig {
+      max_pending_speakers: 2,
+      single_island_mint_ms: 0,
+      ..DiarizationConfig::default()
+    };
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      embedder,
+      manifest.clone(),
+      0,
+      track_id,
+      shared,
+      config,
+    );
+    let mut index = 0u64;
+    let islands = [20, 20, 20, 45, 20, 20];
+    for frames in islands {
+      for _ in 0..frames {
+        splitter.push_frame(frame(index, 0.6, true)).unwrap();
+        index += 1;
+      }
+      splitter.end_segment().unwrap();
+    }
+
+    let speakers: Vec<String> = manifest.snapshot().tracks[0]
+      .interventions
+      .iter()
+      .map(|item| item.speaker.clone())
+      .collect();
+    // The 2-island/800 ms candidate survives eviction when the new 1-island
+    // candidate arrives, so a further matching island promotes it to S2.
+    assert_eq!(speakers, vec!["S1", "U", "U", "U", "U", "S2"]);
     fs::remove_dir_all(root).unwrap();
   }
 }

@@ -138,11 +138,13 @@ notes/
   same-speaker gaps ≤1 s merged within a VAD segment, 40 ms padding, 10 s / 16 MiB island
   block cap) are embedded with in-process TitaNet-small via `sherpa-onnx` and assigned
   anonymous per-track speaker labels `S1..Sn` (cosine match ≥0.55, new <0.45, uncertain
-  0.45–0.55, `U` when embedding fails or the 64-speaker cap is hit; new speakers have no
-  fabricated confidence score). New speakers normally require either a ≥3 s single
-  island or two similar unknown islands totaling ≥1 s; shorter unmatched islands are
-  assigned to the nearest existing speaker with `uncertain` when cosine ≥0.05, keeping
-  the roster from fragmenting. Up to 16 prototypes per speaker. An empty VAD gate close (≥700 ms silence) always ends
+  0.45–0.55; `U` with no confidence when embedding fails, the 64-speaker cap is hit,
+  or a short unmatched island falls below cosine 0.05; new speakers have no fabricated
+  confidence score). New speakers normally require either a ≥3 s single island or two
+  similar unknown islands totaling ≥1 s from a bounded pending pool (max 8 candidates,
+  cosine ≥0.45 to accumulate); shorter unmatched islands are assigned to the nearest
+  existing speaker with `uncertain` when cosine ≥0.05, keeping the roster from
+  fragmenting. Up to 16 prototypes per speaker. An empty VAD gate close (≥700 ms silence) always ends
   the turn, so same-speaker speech after a gate gap gets a new intervention file. One
   shared embedder extractor serializes ONNX calls across tracks. Intervention WAVs rotate
   at 300 s/256 MiB and use the same crash-safe writer. Queue overflow drops diarization

@@ -125,7 +125,7 @@ during this tuning pass; all comparisons used the same VAD gates and chunk bound
 
 1. **Baseline (pre-tuning):** `threshold_id=0.60`, `threshold_new=0.45`,
    `single_island_mint_ms` absent (any unmatched island could mint), no pending pool,
-   `max_prototypes=8`, `max_speakers=16`, `min_new_speaker_ms` direct-duration guard.
+   no duration guard on minting, `max_prototypes=8`, `max_speakers=16`.
 
    Baseline aggregate: DER 3.18%, speaker accuracy 98.0%, boundary F1 40.3%,
    predicted speakers **14.5 avg vs 3.0 true**, uncertain **24.8%**, `U` **11.2%**
@@ -144,7 +144,7 @@ during this tuning pass; all comparisons used the same VAD gates and chunk bound
    - a pending candidate must accumulate ≥2 islands and ≥1 s total speech before
      promotion; a single ≥3 s unknown island may mint directly;
    - lowering `threshold_id` from 0.60 to 0.55 reduced the uncertain band without
-     increasing derivation; lowering `threshold_new` below 0.45 (e.g. 0.35) increased
+     increasing degradation; lowering `threshold_new` below 0.45 (e.g. 0.35) increased
      speaker error and DER, so `threshold_new` stayed 0.45;
    - raising `max_prototypes` to 16 slightly improved cluster count and boundary F1 with
      negligible DER change; `max_speakers` raised to 64 removes artificial `U` pressure
