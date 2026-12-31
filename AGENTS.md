@@ -95,8 +95,11 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   Live splitting uses a size-bounded `sync_channel` (target 8 MiB, 16–1024 frames) with
   `try_send`, a supervised `track-diarizer-*` thread, and `LiveSplitter` island logic
   (pause split 200 ms, min turn 300 ms, merge gap 1 s within a VAD segment, pad 40 ms,
-  island cap 10 s/16 MiB, intervention rotation 300 s/256 MiB, match 0.60/new 0.45,
-  prototypes max 8, clusters max 16, new speakers confidence `None`). A VAD gate close
+  island cap 10 s/16 MiB, intervention rotation 300 s/256 MiB, match 0.55/new 0.45,
+  uncertain 0.45–0.55, single-island mint ≥3000 ms or two similar unknown islands
+  totaling ≥1000 ms via pending pool, short unmatched fallback to nearest existing if
+  cosine ≥0.05 else `U`, prototypes max 16, clusters max 64, new speakers confidence
+  `None`). A VAD gate close
   always ends the current intervention; same-speaker merging does not cross segments.
   One shared embedder mutex serializes ONNX calls across tracks. Queue overflow/embedding
   failure sets a track problem (first problem retained) but must not interrupt raw
@@ -148,7 +151,7 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
 - Fixed VAD/diarization parameters (no config file yet); external `pactl` calls and
   blocking disk sync still have no timeouts.
 - Speaker identification/names (matching STT-TTS enrolled voices) is not implemented;
-  live labels are anonymous per-track `S1..Sn` capped at 16. Island splitting is
+  live labels are anonymous per-track `S1..Sn` capped at 64. Island splitting is
   pause-based with a 10 s/16 MiB block cap; overlapping speech, mid-block speaker changes
   without pauses, and same-speaker merging across a VAD segment close are missed.
   `sherpa-onnx` downloads prebuilt native libs on first build (network or

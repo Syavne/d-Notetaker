@@ -26,8 +26,9 @@ sessions and speaker names are never copied into the manifest.
 `LiveSplitter` in dry-run mode (no intervention files/manifest writes) and prints turn
 JSON. Key knobs can be overridden with environment variables:
 `DIAR_THRESHOLD_ID`, `DIAR_THRESHOLD_NEW`, `DIAR_MIN_TURN_MS`, `DIAR_PAUSE_SPLIT_MS`,
-`DIAR_MERGE_GAP_MS`, `DIAR_PAD_MS`, `DIAR_MAX_SPEAKERS`, `DIAR_MAX_PROTOTYPES`,
-`DIAR_VAD_AGGRESSIVENESS`, plus the other `DiarizationConfig` fields.
+`DIAR_MERGE_GAP_MS`, `DIAR_PAD_MS`, `DIAR_MAX_SPEAKERS`, `DIAR_MIN_NEW_SPEAKER_MS`, `DIAR_MIN_NEW_SPEAKER_ISLANDS`, `DIAR_SINGLE_ISLAND_MINT_MS`,
+`DIAR_PENDING_MATCH_THRESHOLD`, `DIAR_SHORT_ASSIGN_FLOOR`, `DIAR_MAX_PENDING_SPEAKERS`,
+`DIAR_MAX_PROTOTYPES`, `DIAR_VAD_AGGRESSIVENESS`, plus the other `DiarizationConfig` fields.
 
 ```sh
 cargo build --example diarize_bench

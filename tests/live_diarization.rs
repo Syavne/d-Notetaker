@@ -81,6 +81,10 @@ fn live_diarization_splits_chunk_344_into_three_speakers() {
   let speakers: HashSet<&str> = interventions.iter().map(|i| i.speaker.as_str()).collect();
   assert_eq!(interventions.len(), 3, "interventions: {interventions:?}");
   assert_eq!(speakers.len(), 3, "speakers: {speakers:?}");
+  assert!(
+    speakers.iter().all(|label| *label != "U"),
+    "speakers: {speakers:?}"
+  );
   assert!(interventions.iter().all(|i| i.finalized));
   for intervention in interventions {
     let path = manifest.dir().join(&intervention.file);

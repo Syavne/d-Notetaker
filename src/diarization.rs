@@ -20,8 +20,14 @@ pub const PAD_MS: u64 = 40;
 pub const MAX_ISLAND_MS: u64 = 10_000;
 pub const MAX_INTERVENTION_MS: u64 = 300_000;
 pub const MAX_INTERVENTION_BYTES: u64 = 256 * 1024 * 1024;
-pub const THRESHOLD_ID: f32 = 0.60;
+pub const THRESHOLD_ID: f32 = 0.55;
 pub const THRESHOLD_NEW: f32 = 0.45;
+pub const MIN_NEW_SPEAKER_MS: u64 = 1000;
+pub const MAX_PROTOTYPES: usize = 16;
+pub const MIN_NEW_SPEAKER_ISLANDS: usize = 2;
+pub const SINGLE_ISLAND_MINT_MS: u64 = 3000;
+pub const PENDING_MATCH_THRESHOLD: f32 = 0.45;
+pub const SHORT_ASSIGN_FLOOR: f32 = 0.05;
 
 pub fn default_model_path() -> PathBuf {
   std::env::var_os(MODEL_ENV)
@@ -40,6 +46,12 @@ pub struct DiarizationConfig {
   pub max_intervention_bytes: u64,
   pub threshold_id: f32,
   pub threshold_new: f32,
+  pub min_new_speaker_ms: u64,
+  pub min_new_speaker_islands: usize,
+  pub single_island_mint_ms: u64,
+  pub pending_match_threshold: f32,
+  pub short_assign_floor: f32,
+  pub max_pending_speakers: usize,
   pub max_prototypes: usize,
   pub max_speakers: usize,
   pub max_island_bytes: usize,
@@ -57,8 +69,14 @@ impl Default for DiarizationConfig {
       max_intervention_bytes: MAX_INTERVENTION_BYTES,
       threshold_id: THRESHOLD_ID,
       threshold_new: THRESHOLD_NEW,
-      max_prototypes: 8,
-      max_speakers: 16,
+      min_new_speaker_ms: MIN_NEW_SPEAKER_MS,
+      min_new_speaker_islands: MIN_NEW_SPEAKER_ISLANDS,
+      single_island_mint_ms: SINGLE_ISLAND_MINT_MS,
+      pending_match_threshold: PENDING_MATCH_THRESHOLD,
+      short_assign_floor: SHORT_ASSIGN_FLOOR,
+      max_pending_speakers: 8,
+      max_prototypes: MAX_PROTOTYPES,
+      max_speakers: 64,
       max_island_bytes: 16 * 1024 * 1024,
     }
   }
@@ -169,6 +187,12 @@ struct SpeakerCluster {
   prototypes: Vec<Vec<f32>>,
 }
 
+struct PendingSpeaker {
+  prototypes: Vec<Vec<f32>>,
+  duration_ms: u64,
+  islands: usize,
+}
+
 #[derive(Debug, Clone)]
 pub enum DiarEvent {
   Frame(GateFrame),
@@ -207,6 +231,7 @@ pub struct LiveSplitter {
   shared: Option<Arc<TrackShared>>,
   completed_turns: Vec<EvaluatedTurn>,
   clusters: Vec<SpeakerCluster>,
+  pending_speakers: Vec<PendingSpeaker>,
   current_turn: Option<ActiveTurn>,
   island: Vec<FrameSamples>,
   island_speech_frames: usize,
@@ -292,6 +317,7 @@ impl LiveSplitter {
       shared,
       completed_turns: Vec::new(),
       clusters: Vec::new(),
+      pending_speakers: Vec::new(),
       current_turn: None,
       island: Vec::new(),
       island_speech_frames: 0,
@@ -426,7 +452,46 @@ impl LiveSplitter {
     Ok(())
   }
 
-  fn assign_speaker(&mut self, embedding: Vec<f32>) -> (String, Option<f64>, bool) {
+  fn fallback_assignment(
+    &self,
+    best_index: Option<usize>,
+    best_score: f32,
+  ) -> (String, Option<f64>, bool) {
+    if let Some(index) = best_index
+      && best_score >= self.config.short_assign_floor
+    {
+      return (
+        self.clusters[index].label.clone(),
+        Some(best_score as f64),
+        true,
+      );
+    }
+    ("U".to_string(), best_index.map(|_| best_score as f64), true)
+  }
+
+  fn mint_cluster(&mut self, mut prototypes: Vec<Vec<f32>>) -> Option<String> {
+    if self.clusters.len() >= self.config.max_speakers {
+      return None;
+    }
+    if prototypes.is_empty() {
+      return None;
+    }
+    if prototypes.len() > self.config.max_prototypes {
+      prototypes.truncate(self.config.max_prototypes);
+    }
+    let label = format!("S{}", self.clusters.len() + 1);
+    self.clusters.push(SpeakerCluster {
+      label: label.clone(),
+      prototypes,
+    });
+    Some(label)
+  }
+
+  fn assign_speaker(
+    &mut self,
+    embedding: Vec<f32>,
+    speech_duration_ms: u64,
+  ) -> (String, Option<f64>, bool) {
     let embedding = match normalize_embedding(embedding) {
       Ok(embedding) => embedding,
       Err(_) => return ("U".to_string(), None, true),
@@ -445,6 +510,13 @@ impl LiveSplitter {
         }
       }
     }
+    if self.clusters.is_empty() {
+      let label = self.mint_cluster(vec![embedding]);
+      return match label {
+        Some(label) => (label, None, false),
+        None => ("U".to_string(), None, true),
+      };
+    }
     if let Some(index) = best_index
       && best_score >= self.config.threshold_id
     {
@@ -460,15 +532,74 @@ impl LiveSplitter {
       let label = self.clusters[index].label.clone();
       return (label, Some(best_score as f64), true);
     }
-    if self.clusters.len() >= self.config.max_speakers {
-      return ("U".to_string(), Some(best_score as f64), true);
+
+    // Unmatched island: require either a very long single island or repeated
+    // mutually-similar unknown islands before minting a new speaker cluster.
+    if self.config.single_island_mint_ms > 0
+      && speech_duration_ms >= self.config.single_island_mint_ms
+    {
+      if let Some(label) = self.mint_cluster(vec![embedding]) {
+        return (label, None, false);
+      }
+      return self.fallback_assignment(best_index, best_score);
     }
-    let label = format!("S{}", self.clusters.len() + 1);
-    self.clusters.push(SpeakerCluster {
-      label: label.clone(),
+
+    let mut pending_match = None;
+    let mut pending_best = -2.0f32;
+    for (index, pending) in self.pending_speakers.iter().enumerate() {
+      for prototype in &pending.prototypes {
+        let score = cosine(&embedding, prototype);
+        if score > pending_best {
+          pending_best = score;
+          pending_match = Some(index);
+        }
+      }
+    }
+    if let Some(index) = pending_match
+      && pending_best >= self.config.pending_match_threshold
+    {
+      let pending = &mut self.pending_speakers[index];
+      pending.duration_ms = pending.duration_ms.saturating_add(speech_duration_ms);
+      pending.islands += 1;
+      if pending.prototypes.len() < self.config.max_prototypes {
+        pending.prototypes.push(embedding);
+      }
+      let ready = pending.islands >= self.config.min_new_speaker_islands
+        && pending.duration_ms >= self.config.min_new_speaker_ms;
+      if ready {
+        let pending = self.pending_speakers.remove(index);
+        if let Some(label) = self.mint_cluster(pending.prototypes) {
+          return (label, None, false);
+        }
+      }
+      return self.fallback_assignment(best_index, best_score);
+    }
+
+    let pending = PendingSpeaker {
       prototypes: vec![embedding],
-    });
-    (label, None, false)
+      duration_ms: speech_duration_ms,
+      islands: 1,
+    };
+    let ready = pending.islands >= self.config.min_new_speaker_islands
+      && pending.duration_ms >= self.config.min_new_speaker_ms;
+    if ready {
+      if let Some(label) = self.mint_cluster(pending.prototypes) {
+        return (label, None, false);
+      }
+      return self.fallback_assignment(best_index, best_score);
+    }
+    if self.pending_speakers.len() < self.config.max_pending_speakers {
+      self.pending_speakers.push(pending);
+    } else if let Some(index) = self
+      .pending_speakers
+      .iter()
+      .enumerate()
+      .min_by_key(|(_, item)| item.duration_ms)
+      .map(|(index, _)| index)
+    {
+      self.pending_speakers[index] = pending;
+    }
+    self.fallback_assignment(best_index, best_score)
   }
 
   fn process_island(
@@ -488,8 +619,9 @@ impl LiveSplitter {
       .iter()
       .flat_map(|frame| frame.samples.iter().copied())
       .collect();
+    let speech_duration_ms = speech_frames as u64 * self.frame_ms as u64;
     let (label, confidence, uncertain) = match self.embedder.embed(&samples) {
-      Ok(embedding) => self.assign_speaker(embedding),
+      Ok(embedding) => self.assign_speaker(embedding, speech_duration_ms),
       Err(error) => {
         self.set_problem(format!("live splitting embedding failed: {error:#}"));
         ("U".to_string(), None, true)
@@ -719,6 +851,15 @@ mod tests {
     path
   }
 
+  fn test_config() -> DiarizationConfig {
+    DiarizationConfig {
+      min_new_speaker_ms: 300,
+      min_new_speaker_islands: 1,
+      single_island_mint_ms: 0,
+      ..DiarizationConfig::default()
+    }
+  }
+
   fn spec() -> SampleSpec {
     SampleSpec {
       format: SampleFormat::S16Le,
@@ -800,7 +941,7 @@ mod tests {
     let root = temp_root("three");
     let (manifest, track_id) = manifest_for(&root);
     let shared = Arc::new(TrackShared::new());
-    let config = DiarizationConfig::default();
+    let config = test_config();
     let mut splitter = LiveSplitter::new(
       spec(),
       20,
@@ -887,7 +1028,7 @@ mod tests {
       0,
       track_id,
       shared,
-      DiarizationConfig::default(),
+      test_config(),
     );
     for index in 0..10 {
       splitter.push_frame(frame(index, 0.6, true)).unwrap();
@@ -920,7 +1061,7 @@ mod tests {
       0,
       track_id,
       shared,
-      DiarizationConfig::default(),
+      test_config(),
     );
     for _ in 0..20 {
       splitter.push_frame(frame(0, 0.6, true)).unwrap();
@@ -953,14 +1094,14 @@ mod tests {
       0,
       track_id,
       shared,
-      DiarizationConfig::default(),
+      test_config(),
     );
-    assert_eq!(splitter.assign_speaker(vec![1.0, 0.0, 0.0]).0, "S1");
-    let (label, confidence, uncertain) = splitter.assign_speaker(vec![0.5, 0.866, 0.0]);
+    assert_eq!(splitter.assign_speaker(vec![1.0, 0.0, 0.0], 10_000).0, "S1");
+    let (label, confidence, uncertain) = splitter.assign_speaker(vec![0.5, 0.866, 0.0], 10_000);
     assert_eq!(label, "S1");
     assert!(uncertain);
     assert!(confidence.unwrap() > 0.45 && confidence.unwrap() < 0.60);
-    let (label, _, uncertain) = splitter.assign_speaker(vec![0.0, 1.0, 0.0]);
+    let (label, _, uncertain) = splitter.assign_speaker(vec![0.0, 1.0, 0.0], 10_000);
     assert_eq!(label, "S2");
     assert!(!uncertain);
     fs::remove_dir_all(root).unwrap();
@@ -974,7 +1115,7 @@ mod tests {
     let config = DiarizationConfig {
       max_intervention_ms: 100,
       max_intervention_bytes: 1_000_000,
-      ..DiarizationConfig::default()
+      ..test_config()
     };
     let mut splitter = LiveSplitter::new(
       spec(),
@@ -1019,7 +1160,7 @@ mod tests {
       0,
       track_id,
       shared.clone(),
-      DiarizationConfig::default(),
+      test_config(),
     );
     for index in 0..20 {
       splitter.push_frame(frame(index, 0.6, true)).unwrap();
@@ -1053,7 +1194,7 @@ mod tests {
       0,
       track_id,
       shared,
-      DiarizationConfig::default(),
+      test_config(),
     );
     for index in 0..100 {
       splitter.push_frame(frame(index, 0.0, false)).unwrap();
@@ -1065,7 +1206,7 @@ mod tests {
   #[test]
   fn dry_run_records_turns_without_writing_files() {
     let spec = spec();
-    let config = DiarizationConfig::default();
+    let config = test_config();
     let mut splitter = LiveSplitter::new_dry_run(spec, 20, Arc::new(BucketEmbedder), config);
     for index in 0..20 {
       splitter.push_frame(frame(index, 0.6, true)).unwrap();
@@ -1079,5 +1220,53 @@ mod tests {
     assert_eq!(turns[0].speaker, "S1");
     assert!(turns[0].duration_ms > 0);
     assert_eq!(turns[0].start_ms, 0);
+  }
+  #[test]
+  fn short_unknown_island_does_not_mint_new_speaker() {
+    let root = temp_root("min-new-speaker");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let embedder = Arc::new(SequenceEmbedder {
+      vectors: Mutex::new(vec![
+        vec![1.0, 0.0, 0.0],
+        vec![0.0, 1.0, 0.0],
+        vec![0.0, 1.0, 0.0],
+      ]),
+    });
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      embedder,
+      manifest.clone(),
+      0,
+      track_id,
+      shared,
+      DiarizationConfig::default(),
+    );
+
+    // If the first island is short, it still bootstraps S1.
+    for index in 0..20 {
+      splitter.push_frame(frame(index, 0.6, true)).unwrap();
+    }
+    splitter.end_segment().unwrap();
+    // Short island (<1.5 s) that does not match S1 must not mint S2.
+    for index in 100..120 {
+      splitter.push_frame(frame(index, 0.3, true)).unwrap();
+    }
+    splitter.end_segment().unwrap();
+    // A long unmatched island (>=1.5 s) can mint S2.
+    for index in 200..280 {
+      splitter.push_frame(frame(index, 0.1, true)).unwrap();
+    }
+    splitter.end_segment().unwrap();
+
+    let snapshot = manifest.snapshot();
+    let speakers: Vec<&str> = snapshot.tracks[0]
+      .interventions
+      .iter()
+      .map(|item| item.speaker.as_str())
+      .collect();
+    assert_eq!(speakers, vec!["S1", "U", "S2"]);
+    fs::remove_dir_all(root).unwrap();
   }
 }

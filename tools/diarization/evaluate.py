@@ -198,6 +198,8 @@ def aggregate(rows):
         "speaker_error_rate": totals["speaker_error"] / gt_speech if gt_speech else 0.0,
         "speaker_accuracy": 1.0 - totals["speaker_error"] / totals["overlap"] if totals["overlap"] else 0.0,
         "avg_boundary_f1": sum(r["boundary_f1"] for r in rows) / len(rows) if rows else 0.0,
+        "avg_hyp_speakers": sum(r["hyp_speakers"] for r in rows) / len(rows) if rows else 0.0,
+        "avg_gt_speakers": sum(r["gt_speakers"] for r in rows) / len(rows) if rows else 0.0,
         "avg_hyp_turns_per_gt_turn": totals["hyp_turns"] / max(1, totals["gt_turns"]),
         "frames": dict(totals),
     }
@@ -312,6 +314,7 @@ def main():
         f"fa={agg['false_alarm_rate']*100:.1f}% spk_err={agg['speaker_error_rate']*100:.1f}% "
         f"spk_acc={agg['speaker_accuracy']*100:.1f}% avg_bF1={agg['avg_boundary_f1']*100:.1f}% "
         f"turns/gt={agg['avg_hyp_turns_per_gt_turn']:.2f} "
+        f"spk={agg['avg_hyp_speakers']:.1f}/{agg['avg_gt_speakers']:.1f} "
         f"unc={agg['uncertain_pct']:.0f}% U={agg['u_pct']:.0f}%"
     )
 
