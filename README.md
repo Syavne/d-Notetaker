@@ -168,7 +168,8 @@ DNOTETAKER_DIARIZATION_WAV=path/to/chunk.wav cargo test --test live_diarization 
 
 Diarization tuning tools live in `tools/diarization/` (anonymized STT-TTS benchmark
 export, dry-run Rust runner, DER/boundary/fragmentation metrics); see
-`tools/diarization/README.md`.
+`tools/diarization/README.md` for usage and `docs/TUNING.md` for methodology, findings,
+and tuned policy details.
 
 The live test creates an isolated pid-named null sink (no loopback, so no audible
 playback), plays steady background noise followed by a generated 440 Hz tone with
