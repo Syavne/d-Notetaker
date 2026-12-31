@@ -8,25 +8,31 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const MANIFEST_VERSION: u32 = 1;
+pub const MANIFEST_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VadManifest {
   pub frame_ms: u32,
+  pub aggressiveness: u8,
   pub pre_roll_ms: u32,
-  pub post_roll_ms: u32,
-  pub trigger_dbfs: f64,
-  pub release_dbfs: f64,
+  pub speech_start_ms: u32,
+  pub silence_ms: u32,
+  pub min_utterance_ms: u32,
+  pub rms_floor: f64,
+  pub trailing_trim_ms: u32,
 }
 
 impl From<&VadConfig> for VadManifest {
   fn from(config: &VadConfig) -> Self {
     Self {
       frame_ms: config.frame_ms,
+      aggressiveness: config.aggressiveness,
       pre_roll_ms: config.pre_roll_ms,
-      post_roll_ms: config.post_roll_ms,
-      trigger_dbfs: config.trigger_dbfs,
-      release_dbfs: config.release_dbfs,
+      speech_start_ms: config.speech_start_ms,
+      silence_ms: config.silence_ms,
+      min_utterance_ms: config.min_utterance_ms,
+      rms_floor: config.rms_floor,
+      trailing_trim_ms: config.trailing_trim_ms,
     }
   }
 }
@@ -373,7 +379,13 @@ mod tests {
     assert_eq!(manifest.tracks.len(), 2);
     assert_eq!(manifest.tracks[0].kind, "input");
     assert_eq!(manifest.tracks[1].source_name, "sink.monitor");
-    assert_eq!(manifest.vad.pre_roll_ms, 1500);
+    assert_eq!(manifest.vad.pre_roll_ms, 400);
+    assert_eq!(manifest.vad.speech_start_ms, 100);
+    assert_eq!(manifest.vad.silence_ms, 700);
+    assert_eq!(manifest.vad.min_utterance_ms, 300);
+    assert_eq!(manifest.vad.trailing_trim_ms, 200);
+    assert_eq!(manifest.vad.rms_floor, 0.008);
+    assert_eq!(manifest.vad.aggressiveness, 2);
     assert!(manifest.started_at.contains("2026-12-31T14:05:09"));
     assert!(manifest.started_utc.ends_with('Z'));
 

@@ -10,11 +10,12 @@ manifest.
 
 - Linux with PulseAudio or PipeWire-Pulse and the `pactl` / `parec` tools
   (`pulseaudio-utils` on Debian/Ubuntu, or the `pipewire-pulse` tools).
-- Rust toolchain with edition 2024 support (tested with Rust 1.100).
+- Rust toolchain with edition 2024 support (tested with Rust 1.100) and a C compiler
+  for the `webrtc-vad` build dependency via `cc`.
 - `paplay` is needed only for the optional ignored live test.
 - `pavucontrol` (optional) makes it easy to route a conference app's output to the
   virtual sink.
-- No `libpulse-dev` or native audio library headers are required.
+- No `libpulse-dev` or native PulseAudio development headers are required.
 
 ## Build and run
 
@@ -80,7 +81,9 @@ notes/
 - Chunk names are `<sequence:06>_<start_ms:09>ms.wav`; `start_ms` is the chunk start
   offset in that track's captured timeline.
 - Collisions in the same second get a `-2`, `-3`, ... suffix.
-- `manifest.json` records the app version, local and UTC start timestamps, VAD settings,
+- `manifest.json` (schema version 2) records the app version, local and UTC start
+  timestamps, VAD settings (`frame_ms`, `aggressiveness`, `pre_roll_ms`,
+  `speech_start_ms`, `silence_ms`, `min_utterance_ms`, `rms_floor`, `trailing_trim_ms`),
   and per-track metadata (`id`, `kind`, `source_name`, `description`, `sample_rate`,
   `channels`, `sample_format`, and chunks with `file`, `start_ms`, `duration_ms`,
   `data_bytes`, and `finalized`).
@@ -93,9 +96,16 @@ notes/
   `s16le`, `s24le`, `s32le`, `float32le`. Unsupported sources are listed but disabled.
 - **Separate tracks:** each selected source gets its own `parec` process and worker
   thread; tracks are never mixed.
-- **Silence gate:** 20 ms frames, 1.5 s pre-roll, 1.5 s post-roll, trigger at −50 dBFS,
-  release at −55 dBFS (hysteresis). Long silences are omitted, while pre-roll and
-  post-roll keep speech boundaries intact.
+- **Speech detection:** WebRTC VAD (`webrtc-vad`, aggressiveness 2) classifies each
+  20 ms source frame. Detection runs on an in-memory mono 16 kHz copy of the frame; the
+  saved PCM stays byte-for-byte native. Defaults mirror STT-TTS: up to 400 ms
+  pre-speech pre-roll, 100 ms consecutive speech to confirm start (5 frames), 300 ms
+  minimum speech (15 speech frames, cumulative within a candidate whose pauses stay
+  under the 700 ms silence window), 700 ms silence to end a segment, only the first
+  200 ms of trailing silence kept, and a speech-frame RMS floor of 0.008 (~−42 dBFS).
+  Background noise, silence, short blips, and quiet low-RMS candidates do not create
+  files. Pending frames stay in memory until an utterance qualifies (candidate buffers
+  are capped at 30 s per track); trailing silence is trimmed on close/stop.
 - **Chunking and crash safety:** WAV chunks rotate at 300 s or 256 MiB. Data is flushed
   and the WAV header patched on every 64 KiB buffer flush, with `sync_data` every 2 s.
   `manifest.json` is written atomically and updates open-chunk progress every 2 s, so a
@@ -116,10 +126,14 @@ cargo test --test live_pulse -- --ignored   # needs a working PulseAudio/PipeWir
 ```
 
 The live test creates an isolated pid-named null sink (no loopback, so no audible
-playback), plays a generated tone into it with `paplay`, records it through the native
-monitor, and checks WAV validity, duration, and RMS level. All other tests are offline:
-synthetic PCM exercises VAD, chunk rotation, partial final frames, manifest updates,
-Pulse parsing/provisioning with a fake runner, and TUI state with a fake Pulse backend.
+playback), plays steady background noise followed by a generated 440 Hz tone with
+`paplay`, and checks that noise opens no chunk while the tone produces one valid WAV
+chunk with expected duration and RMS level. All other tests are offline: synthetic PCM
+with injected speech detectors exercises the VAD gate (noise, blips, RMS floor,
+pre-roll, trailing trim), chunk rotation, partial final frames, manifest updates,
+Pulse parsing/provisioning with a fake runner, and TUI state with a fake Pulse backend;
+the WebRTC detector is also unit-tested across supported formats/rates, silence, and
+noise.
 
 ## Project layout
 
@@ -129,7 +143,7 @@ Pulse parsing/provisioning with a fake runner, and TUI state with a fake Pulse b
 | `src/pulse.rs` | PulseAudio CLI wrapper, devices/sample specs, virtual sink lifecycle |
 | `src/session.rs` | Session directory, track ids, manifest serialization/atomic writes |
 | `src/wav.rs` | Chunked WAV writer with header patching and syncs |
-| `src/vad.rs` | Energy gate, pre/post-roll buffers, per-format RMS/dBFS |
+| `src/vad.rs` | WebRTC VAD detector (native-format 16 kHz mono copy), speech gate, pre-roll/pending buffers, RMS floor |
 | `src/recorder.rs` | Recorder orchestration, `parec` workers, chunk rotation, status |
 | `src/tui.rs` | Ratatui picker/recording UI and key handling |
 | `tests/live_pulse.rs` | Ignored live PulseAudio smoke test |
@@ -141,8 +155,11 @@ Pulse parsing/provisioning with a fake runner, and TUI state with a fake Pulse b
 - No live playback/monitoring of selected sources while recording.
 - No pause/resume, chapter marks, compressed codecs, or STT transcription in this
   version; the manifest and separate tracks are structured for later STT consumption.
-- Fixed VAD thresholds and chunk limits; no signal handlers for SIGTERM/SIGHUP (periodic
+- Fixed VAD parameters and chunk limits; no signal handlers for SIGTERM/SIGHUP (periodic
   flushes still keep chunks recoverable; the next open refreshes orphan sink modules).
+- A pending VAD candidate can buffer up to 30 s per track in memory before it is
+  discarded; this caps RAM if something continuously passes WebRTC VAD without
+  reaching the RMS floor/minimum-speech rules.
 - The virtual sink name is shared; run one instance at a time.
 - Pulse null-sink monitors only emit frames while the sink has activity, so a track
   selected before call audio starts may begin at `start_ms = 0` with no pre-roll frames.

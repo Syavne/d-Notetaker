@@ -24,6 +24,25 @@ impl Drop for ModuleGuard {
   }
 }
 
+fn push_sample(bytes: &mut Vec<u8>, format: SampleFormat, value: f32) {
+  match format {
+    SampleFormat::S16Le => {
+      let sample = (value.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+      bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    SampleFormat::S24Le => {
+      let sample = (value.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+      let raw = sample.to_le_bytes();
+      bytes.extend_from_slice(&raw[..3]);
+    }
+    SampleFormat::S32Le => {
+      let sample = (value.clamp(-1.0, 1.0) * 2_147_483_647.0).round() as i32;
+      bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    SampleFormat::Float32Le => bytes.extend_from_slice(&value.to_le_bytes()),
+  }
+}
+
 fn encode_tone(spec: &SampleSpec, seconds: f32) -> Vec<u8> {
   let channels = spec.channels as usize;
   let frames = (spec.rate as f32 * seconds).round() as usize;
@@ -31,26 +50,28 @@ fn encode_tone(spec: &SampleSpec, seconds: f32) -> Vec<u8> {
   let mut bytes = Vec::with_capacity(frames * channels * bytes_per_sample);
   for frame in 0..frames {
     let phase = 2.0 * PI * 440.0 * frame as f32 / spec.rate as f32;
-    let value = (phase.sin() * 0.25).clamp(-1.0, 1.0);
+    let value = phase.sin() * 0.25;
     for _ in 0..channels {
-      match spec.format {
-        SampleFormat::S16Le => {
-          let sample = (value * 32767.0).round() as i16;
-          bytes.extend_from_slice(&sample.to_le_bytes());
-        }
-        SampleFormat::S24Le => {
-          let sample = (value * 8_388_607.0).round() as i32;
-          let raw = sample.to_le_bytes();
-          bytes.extend_from_slice(&raw[..3]);
-        }
-        SampleFormat::S32Le => {
-          let sample = (value * 2_147_483_647.0).round() as i32;
-          bytes.extend_from_slice(&sample.to_le_bytes());
-        }
-        SampleFormat::Float32Le => {
-          bytes.extend_from_slice(&value.to_le_bytes());
-        }
-      }
+      push_sample(&mut bytes, spec.format, value);
+    }
+  }
+  bytes
+}
+
+fn encode_noise(spec: &SampleSpec, seconds: f32) -> Vec<u8> {
+  let channels = spec.channels as usize;
+  let frames = (spec.rate as f32 * seconds).round() as usize;
+  let bytes_per_sample = spec.format.bytes_per_sample() as usize;
+  let mut bytes = Vec::with_capacity(frames * channels * bytes_per_sample);
+  let mut state = 0x1234_5678_9abc_def0u64;
+  for _ in 0..frames {
+    state = state
+      .wrapping_mul(6_364_136_223_846_793_005)
+      .wrapping_add(1_442_695_040_888_963_407);
+    let unit = ((state >> 33) as f32 / 2_147_483_647.0) * 2.0 - 1.0;
+    let value = unit * 0.02;
+    for _ in 0..channels {
+      push_sample(&mut bytes, spec.format, value);
     }
   }
   bytes
@@ -124,11 +145,14 @@ fn live_virtual_sink_and_tone_capture() {
   let tone_bytes = tone_writer.finish().expect("finalize tone WAV");
   assert_eq!(tone_bytes, tone_pcm.len() as u64);
 
-  let vad = VadConfig {
-    pre_roll_ms: 200,
-    post_roll_ms: 200,
-    ..VadConfig::default()
-  };
+  let noise_path = work_root.join("noise.wav");
+  let mut noise_writer = WavChunkWriter::create(&noise_path, spec).expect("create noise WAV");
+  let noise_pcm = encode_noise(&spec, 1.0);
+  noise_writer.write_pcm(&noise_pcm).expect("write noise PCM");
+  let noise_bytes = noise_writer.finish().expect("finalize noise WAV");
+  assert_eq!(noise_bytes, noise_pcm.len() as u64);
+
+  let vad = VadConfig::default();
   let notes_root = work_root.join("notes");
   let capture_started = Instant::now();
   let mut recorder = Recorder::start_with_config(
@@ -139,13 +163,35 @@ fn live_virtual_sink_and_tone_capture() {
   )
   .expect("start recorder on test sink");
 
-  sleep(Duration::from_millis(700));
+  sleep(Duration::from_millis(300));
+  let noise_status = Command::new("paplay")
+    .arg(format!("--device={test_sink_name}"))
+    .arg(&noise_path)
+    .status()
+    .expect("run paplay noise");
+  assert!(
+    noise_status.success(),
+    "paplay noise failed with {noise_status}"
+  );
+  sleep(Duration::from_millis(900));
+  let track_shared = &recorder.tracks()[0].shared;
+  assert_eq!(
+    track_shared.chunks_opened(),
+    0,
+    "steady background noise must not open a recording chunk"
+  );
+  assert_eq!(
+    track_shared.bytes_saved(),
+    0,
+    "steady background noise must not write audio bytes"
+  );
+
   let status = Command::new("paplay")
     .arg(format!("--device={test_sink_name}"))
     .arg(&tone_path)
     .status()
-    .expect("run paplay");
-  assert!(status.success(), "paplay failed with {status}");
+    .expect("run paplay tone");
+  assert!(status.success(), "paplay tone failed with {status}");
   sleep(Duration::from_millis(500));
   recorder.stop().expect("stop recorder cleanly");
   let elapsed_ms = capture_started.elapsed().as_millis();
@@ -162,8 +208,8 @@ fn live_virtual_sink_and_tone_capture() {
     "saved duration should cover the 1 s tone plus 0.2 s pre/post roll without long silence: {duration_ms} ms"
   );
   assert!(
-    chunk.start_ms < 1200,
-    "chunk should not be timestamped after the tone, got start_ms={}",
+    chunk.start_ms as u128 <= elapsed_ms,
+    "chunk start_ms ({}) must be within the session timeline ({elapsed_ms} ms)",
     chunk.start_ms
   );
   assert!(

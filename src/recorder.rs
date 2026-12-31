@@ -1,6 +1,8 @@
 use crate::pulse::{Device, SampleSpec};
 use crate::session::{ChunkManifest, ManifestStore};
-use crate::vad::{GateDecision, VadConfig, VadGate, rms_dbfs};
+use crate::vad::{
+  GateDecision, GateFrame, SpeechDetector, VadConfig, VadGate, WebrtcVad, rms_level,
+};
 use crate::wav::{MAX_CHUNK_BYTES, MAX_CHUNK_DURATION_MS, WavChunkWriter};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Local};
@@ -438,7 +440,7 @@ struct TrackWorkerState<'a> {
   manifest: &'a ManifestStore,
   shared: &'a TrackShared,
   gate: VadGate,
-  frames_pushed: u64,
+  detector: Box<dyn SpeechDetector>,
   next_chunk_number: u64,
   active_chunk: Option<ActiveChunk>,
   limits: ChunkLimits,
@@ -456,6 +458,7 @@ impl<'a> TrackWorkerState<'a> {
     shared: &'a TrackShared,
     vad_config: &VadConfig,
     limits: ChunkLimits,
+    detector: Box<dyn SpeechDetector>,
   ) -> Self {
     let frame_samples = ((spec.rate as u64 * vad_config.frame_ms as u64) + 500) / 1000;
     Self {
@@ -467,7 +470,7 @@ impl<'a> TrackWorkerState<'a> {
       manifest,
       shared,
       gate: VadGate::new(vad_config.clone()),
-      frames_pushed: 0,
+      detector,
       next_chunk_number: 1,
       active_chunk: None,
       limits,
@@ -523,7 +526,49 @@ impl<'a> TrackWorkerState<'a> {
     Ok(())
   }
 
+  fn apply_gate_decision(&mut self, decision: GateDecision) -> Result<()> {
+    match decision {
+      GateDecision::Idle => {
+        self.shared.set_active(false);
+      }
+      GateDecision::Pending => {}
+      GateDecision::Start { frames } => {
+        if self.active_chunk.is_some() {
+          bail!("VAD start decision while a chunk is already open");
+        }
+        self.shared.set_active(true);
+        let Some(first) = frames.first() else {
+          bail!("VAD start decision without frames");
+        };
+        let chunk = self.open_chunk(first.index)?;
+        self.active_chunk = Some(chunk);
+        self.write_gate_frames(frames)?;
+      }
+      GateDecision::Write { frames } => {
+        self.write_gate_frames(frames)?;
+      }
+      GateDecision::Close { frames } => {
+        self.write_gate_frames(frames)?;
+        if let Some(chunk) = self.active_chunk.take() {
+          self.finish_chunk(chunk)?;
+        }
+        self.shared.set_active(false);
+      }
+    }
+    Ok(())
+  }
+
+  fn write_gate_frames(&mut self, frames: Vec<GateFrame>) -> Result<()> {
+    for frame in frames {
+      self.rotate_if_needed(frame.index, frame.data.len())?;
+      self.write_frame_to_active(&frame.data)?;
+    }
+    Ok(())
+  }
+
   fn finish_active(&mut self) -> Result<()> {
+    let flush_decision = self.gate.flush();
+    self.apply_gate_decision(flush_decision)?;
     if let Some(chunk) = self.active_chunk.take() {
       self.finish_chunk(chunk)?;
     }
@@ -584,44 +629,11 @@ impl<'a> TrackWorkerState<'a> {
   }
 
   fn push_frame(&mut self, frame: Vec<u8>) -> Result<()> {
-    let frame_index = self.frames_pushed;
-    self.frames_pushed += 1;
     self.shared.frames_seen.fetch_add(1, Ordering::Relaxed);
-    let level = rms_dbfs(self.spec.format, &frame);
-    match self.gate.push(frame, level) {
-      GateDecision::Dropped => {
-        self.shared.set_active(false);
-      }
-      GateDecision::Start {
-        first_frame_index,
-        frames,
-      } => {
-        if let Some(chunk) = self.active_chunk.take() {
-          self.finish_chunk(chunk)?;
-        }
-        self.shared.set_active(true);
-        let chunk = self.open_chunk(first_frame_index)?;
-        self.active_chunk = Some(chunk);
-        for (offset, buffered) in frames.into_iter().enumerate() {
-          let index = first_frame_index + offset as u64;
-          self.rotate_if_needed(index, buffered.len())?;
-          self.write_frame_to_active(&buffered)?;
-        }
-      }
-      GateDecision::Continue { frame } => {
-        self.rotate_if_needed(frame_index, frame.len())?;
-        self.write_frame_to_active(&frame)?;
-      }
-      GateDecision::ContinueAndClose { frame } => {
-        self.rotate_if_needed(frame_index, frame.len())?;
-        self.write_frame_to_active(&frame)?;
-        if let Some(chunk) = self.active_chunk.take() {
-          self.finish_chunk(chunk)?;
-        }
-        self.shared.set_active(false);
-      }
-    }
-    Ok(())
+    let rms = rms_level(self.spec.format, &frame);
+    let is_speech = self.detector.is_speech(&frame)?;
+    let decision = self.gate.push(frame, is_speech, rms);
+    self.apply_gate_decision(decision)
   }
 }
 
@@ -636,7 +648,8 @@ fn run_track_worker<R: Read>(
   vad_config: &VadConfig,
   stop_flag: &AtomicBool,
 ) -> Result<()> {
-  run_track_worker_with_limits(
+  let detector = WebrtcVad::new(*spec, vad_config.frame_ms, vad_config.aggressiveness)?;
+  run_track_worker_with_detector(
     reader,
     spec,
     track_index,
@@ -646,11 +659,12 @@ fn run_track_worker<R: Read>(
     vad_config,
     stop_flag,
     ChunkLimits::default(),
+    Box::new(detector),
   )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_track_worker_with_limits<R: Read>(
+fn run_track_worker_with_detector<R: Read>(
   mut reader: R,
   spec: &SampleSpec,
   track_index: usize,
@@ -660,6 +674,7 @@ fn run_track_worker_with_limits<R: Read>(
   vad_config: &VadConfig,
   stop_flag: &AtomicBool,
   limits: ChunkLimits,
+  detector: Box<dyn SpeechDetector>,
 ) -> Result<()> {
   vad_config.validate()?;
   let block_align = spec.block_align() as usize;
@@ -677,6 +692,7 @@ fn run_track_worker_with_limits<R: Read>(
     shared,
     vad_config,
     limits,
+    detector,
   );
   let mut pending: Vec<u8> = Vec::with_capacity(frame_bytes + READ_BUFFER_BYTES);
   let mut read_buffer = vec![0u8; READ_BUFFER_BYTES];
@@ -724,6 +740,7 @@ mod tests {
   use super::*;
   use crate::pulse::{DeviceKind, SampleFormat};
   use crate::session::ManifestStore;
+  use crate::vad::{SpeechDetector, VadConfig, rms_dbfs};
   use chrono::{Local, TimeZone};
   use std::fs;
   use std::io::Cursor;
@@ -774,13 +791,38 @@ mod tests {
     bytes
   }
 
-  fn test_vad() -> VadConfig {
+  struct NonZeroDetector;
+  impl SpeechDetector for NonZeroDetector {
+    fn is_speech(&mut self, frame: &[u8]) -> Result<bool> {
+      Ok(frame.iter().any(|byte| *byte != 0))
+    }
+  }
+
+  struct NeverSpeech;
+  impl SpeechDetector for NeverSpeech {
+    fn is_speech(&mut self, _frame: &[u8]) -> Result<bool> {
+      Ok(false)
+    }
+  }
+
+  fn fast_config() -> VadConfig {
     VadConfig {
       frame_ms: 20,
-      pre_roll_ms: 100,
-      post_roll_ms: 100,
-      trigger_dbfs: -50.0,
-      release_dbfs: -55.0,
+      aggressiveness: 2,
+      pre_roll_ms: 20,
+      speech_start_ms: 20,
+      silence_ms: 700,
+      min_utterance_ms: 20,
+      rms_floor: 0.008,
+      trailing_trim_ms: 200,
+    }
+  }
+
+  fn spec_16k_mono() -> SampleSpec {
+    SampleSpec {
+      format: SampleFormat::S16Le,
+      channels: 1,
+      rate: 16000,
     }
   }
 
@@ -803,25 +845,56 @@ mod tests {
   }
 
   #[test]
-  fn worker_skips_silence_and_writes_pre_and_post_roll_chunks() {
-    let root = temp_dir("gating");
+  fn background_noise_never_creates_chunks() {
+    let root = temp_dir("noise");
     let device = device("mic-source", "Camera Mono");
-    let manifest = ManifestStore::create(
-      &root,
-      std::slice::from_ref(&device),
-      started_time(),
-      &test_vad(),
+    let vad = VadConfig::default();
+    let manifest =
+      ManifestStore::create(&root, std::slice::from_ref(&device), started_time(), &vad).unwrap();
+    let track_id = manifest.snapshot().tracks[0].id.clone();
+    let shared = TrackShared::new();
+    let stop_flag = AtomicBool::new(true);
+    let mut pcm = Vec::new();
+    for _ in 0..200 {
+      pcm.extend_from_slice(&s16_frame(8192, 320));
+    }
+    run_track_worker_with_detector(
+      Cursor::new(pcm),
+      &spec_16k_mono(),
+      0,
+      &track_id,
+      &manifest,
+      &shared,
+      &vad,
+      &stop_flag,
+      ChunkLimits::default(),
+      Box::new(NeverSpeech),
     )
     .unwrap();
+    assert_eq!(shared.chunks_opened(), 0);
+    assert_eq!(shared.chunks_finished(), 0);
+    assert_eq!(shared.bytes_saved(), 0);
+    assert!(manifest.snapshot().tracks[0].chunks.is_empty());
+    assert_eq!(
+      fs::read_dir(manifest.dir().join(&track_id))
+        .unwrap()
+        .count(),
+      0
+    );
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn worker_skips_silence_and_trims_with_webbrtc_style_windows() {
+    let root = temp_dir("gating");
+    let device = device("mic-source", "Camera Mono");
+    let vad = VadConfig::default();
+    let manifest =
+      ManifestStore::create(&root, std::slice::from_ref(&device), started_time(), &vad).unwrap();
     let track_id = manifest.snapshot().tracks[0].id.clone();
     let shared = TrackShared::new();
     let stop_flag = AtomicBool::new(true);
 
-    let spec = SampleSpec {
-      format: SampleFormat::S16Le,
-      channels: 1,
-      rate: 16000,
-    };
     let samples_per_frame = 320;
     let mut pcm = Vec::new();
     for _ in 0..100 {
@@ -837,34 +910,36 @@ mod tests {
       pcm.extend_from_slice(&s16_frame(8192, samples_per_frame));
     }
 
-    run_track_worker(
+    run_track_worker_with_detector(
       Cursor::new(pcm),
-      &spec,
+      &spec_16k_mono(),
       0,
       &track_id,
       &manifest,
       &shared,
-      &test_vad(),
+      &vad,
       &stop_flag,
+      ChunkLimits::default(),
+      Box::new(NonZeroDetector),
     )
     .unwrap();
 
     assert!(!shared.is_active());
     assert_eq!(shared.chunks_opened(), 2);
     assert_eq!(shared.chunks_finished(), 2);
-    assert_eq!(shared.bytes_saved(), 85 * 640 + 30 * 640);
+    assert_eq!(shared.bytes_saved(), 105 * 640 + 45 * 640);
     assert!(shared.problem().is_none());
 
     let snapshot = manifest.snapshot();
     let chunks = &snapshot.tracks[0].chunks;
     assert_eq!(chunks.len(), 2);
-    assert_eq!(chunks[0].start_ms, 1900);
-    assert_eq!(chunks[0].duration_ms, Some(1700));
-    assert_eq!(chunks[0].data_bytes, 85 * 640);
+    assert_eq!(chunks[0].start_ms, 1600);
+    assert_eq!(chunks[0].duration_ms, Some(2100));
+    assert_eq!(chunks[0].data_bytes, 105 * 640);
     assert!(chunks[0].finalized);
-    assert_eq!(chunks[1].start_ms, 7400);
-    assert_eq!(chunks[1].duration_ms, Some(600));
-    assert_eq!(chunks[1].data_bytes, 30 * 640);
+    assert_eq!(chunks[1].start_ms, 7100);
+    assert_eq!(chunks[1].duration_ms, Some(900));
+    assert_eq!(chunks[1].data_bytes, 45 * 640);
     assert!(chunks[1].finalized);
 
     for chunk in chunks {
@@ -895,31 +970,32 @@ mod tests {
     let track_id = manifest.snapshot().tracks[0].id.clone();
     let shared = TrackShared::new();
     let stop_flag = AtomicBool::new(true);
-    let spec = SampleSpec {
-      format: SampleFormat::S16Le,
-      channels: 1,
-      rate: 16000,
-    };
     let mut pcm = Vec::new();
     for _ in 0..50 {
       pcm.extend_from_slice(&s16_frame(0, 320));
     }
-    run_track_worker(
+    run_track_worker_with_detector(
       Cursor::new(pcm),
-      &spec,
+      &spec_16k_mono(),
       0,
       &track_id,
       &manifest,
       &shared,
       &VadConfig::default(),
       &stop_flag,
+      ChunkLimits::default(),
+      Box::new(NonZeroDetector),
     )
     .unwrap();
     assert_eq!(shared.chunks_opened(), 0);
     assert_eq!(shared.bytes_saved(), 0);
     assert!(manifest.snapshot().tracks[0].chunks.is_empty());
-    let track_dir = manifest.dir().join(&track_id);
-    assert_eq!(fs::read_dir(track_dir).unwrap().count(), 0);
+    assert_eq!(
+      fs::read_dir(manifest.dir().join(&track_id))
+        .unwrap()
+        .count(),
+      0
+    );
     fs::remove_dir_all(root).unwrap();
   }
 
@@ -927,38 +1003,29 @@ mod tests {
   fn worker_rotates_chunk_at_max_duration() {
     let root = temp_dir("rotation");
     let device = device("mic-source", "Camera Mono");
-    let vad = VadConfig {
-      frame_ms: 20,
-      pre_roll_ms: 20,
-      post_roll_ms: 20,
-      trigger_dbfs: -50.0,
-      release_dbfs: -55.0,
-    };
+    let vad = VadConfig::default();
     let manifest =
       ManifestStore::create(&root, std::slice::from_ref(&device), started_time(), &vad).unwrap();
     let track_id = manifest.snapshot().tracks[0].id.clone();
     let shared = TrackShared::new();
     let stop_flag = AtomicBool::new(true);
-    let spec = SampleSpec {
-      format: SampleFormat::S16Le,
-      channels: 1,
-      rate: 16000,
-    };
     let frame = s16_frame(4096, 320);
     let total_frames = 15_005usize;
     let mut pcm = Vec::with_capacity(total_frames * frame.len());
     for _ in 0..total_frames {
       pcm.extend_from_slice(&frame);
     }
-    run_track_worker(
+    run_track_worker_with_detector(
       Cursor::new(pcm),
-      &spec,
+      &spec_16k_mono(),
       0,
       &track_id,
       &manifest,
       &shared,
       &vad,
       &stop_flag,
+      ChunkLimits::default(),
+      Box::new(NonZeroDetector),
     )
     .unwrap();
     let snapshot = manifest.snapshot();
@@ -978,37 +1045,189 @@ mod tests {
   }
 
   #[test]
-  fn worker_reports_unexpected_eof_but_keeps_finalized_chunk() {
-    let root = temp_dir("eof");
+  fn worker_flushes_kept_trailing_silence_on_clean_stop() {
+    let root = temp_dir("flush-tail");
     let device = device("mic-source", "Camera Mono");
-    let manifest = ManifestStore::create(
-      &root,
-      std::slice::from_ref(&device),
-      started_time(),
-      &test_vad(),
-    )
-    .unwrap();
+    let vad = VadConfig::default();
+    let manifest =
+      ManifestStore::create(&root, std::slice::from_ref(&device), started_time(), &vad).unwrap();
     let track_id = manifest.snapshot().tracks[0].id.clone();
     let shared = TrackShared::new();
-    let stop_flag = AtomicBool::new(false);
-    let spec = SampleSpec {
-      format: SampleFormat::S16Le,
-      channels: 1,
-      rate: 16000,
-    };
+    let stop_flag = AtomicBool::new(true);
     let mut pcm = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..20 {
       pcm.extend_from_slice(&s16_frame(8192, 320));
     }
-    let error = run_track_worker(
+    for _ in 0..20 {
+      pcm.extend_from_slice(&s16_frame(0, 320));
+    }
+    run_track_worker_with_detector(
       Cursor::new(pcm),
-      &spec,
+      &spec_16k_mono(),
       0,
       &track_id,
       &manifest,
       &shared,
-      &test_vad(),
+      &vad,
       &stop_flag,
+      ChunkLimits::default(),
+      Box::new(NonZeroDetector),
+    )
+    .unwrap();
+    let snapshot = manifest.snapshot();
+    let chunks = &snapshot.tracks[0].chunks;
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].start_ms, 0);
+    assert_eq!(chunks[0].duration_ms, Some(600));
+    assert_eq!(chunks[0].data_bytes, 30 * 640);
+    assert!(chunks[0].finalized);
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn worker_uses_actual_bytes_for_partial_final_frame_duration() {
+    let root = temp_dir("partial");
+    let device = device("mic-source", "Camera Mono");
+    let vad = fast_config();
+    let manifest =
+      ManifestStore::create(&root, std::slice::from_ref(&device), started_time(), &vad).unwrap();
+    let track_id = manifest.snapshot().tracks[0].id.clone();
+    let shared = TrackShared::new();
+    let stop_flag = AtomicBool::new(true);
+    let mut pcm = Vec::new();
+    for _ in 0..3 {
+      pcm.extend_from_slice(&s16_frame(8192, 320));
+    }
+    pcm.extend_from_slice(&s16_frame(8192, 50));
+    run_track_worker_with_detector(
+      Cursor::new(pcm),
+      &spec_16k_mono(),
+      0,
+      &track_id,
+      &manifest,
+      &shared,
+      &vad,
+      &stop_flag,
+      ChunkLimits::default(),
+      Box::new(NonZeroDetector),
+    )
+    .unwrap();
+    let chunk = &manifest.snapshot().tracks[0].chunks[0];
+    assert_eq!(chunk.data_bytes, 3 * 640 + 100);
+    assert_eq!(chunk.duration_ms, Some(63));
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn worker_rotates_chunk_at_byte_limit() {
+    let root = temp_dir("byte-rotation");
+    let device = device("mic-source", "Camera Mono");
+    let vad = fast_config();
+    let manifest =
+      ManifestStore::create(&root, std::slice::from_ref(&device), started_time(), &vad).unwrap();
+    let track_id = manifest.snapshot().tracks[0].id.clone();
+    let shared = TrackShared::new();
+    let stop_flag = AtomicBool::new(true);
+    let frame = s16_frame(4096, 320);
+    let mut pcm = Vec::new();
+    for _ in 0..5 {
+      pcm.extend_from_slice(&frame);
+    }
+    let limits = ChunkLimits {
+      max_duration_ms: 300_000,
+      max_bytes: 1500,
+      progress_interval: Duration::from_secs(2),
+    };
+    run_track_worker_with_detector(
+      Cursor::new(pcm),
+      &spec_16k_mono(),
+      0,
+      &track_id,
+      &manifest,
+      &shared,
+      &vad,
+      &stop_flag,
+      limits,
+      Box::new(NonZeroDetector),
+    )
+    .unwrap();
+    let snapshot = manifest.snapshot();
+    let chunks = &snapshot.tracks[0].chunks;
+    assert_eq!(chunks.len(), 3);
+    assert_eq!(chunks[0].data_bytes, 1280);
+    assert_eq!(chunks[0].duration_ms, Some(40));
+    assert_eq!(chunks[1].data_bytes, 1280);
+    assert_eq!(chunks[1].duration_ms, Some(40));
+    assert_eq!(chunks[2].data_bytes, 640);
+    assert_eq!(chunks[2].duration_ms, Some(20));
+    assert!(chunks.iter().all(|chunk| chunk.data_bytes <= 1500));
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn open_chunk_progress_is_persisted_before_finalization() {
+    let root = temp_dir("progress");
+    let device = device("mic-source", "Camera Mono");
+    let vad = fast_config();
+    let manifest =
+      ManifestStore::create(&root, std::slice::from_ref(&device), started_time(), &vad).unwrap();
+    let track_id = manifest.snapshot().tracks[0].id.clone();
+    let shared = TrackShared::new();
+    let limits = ChunkLimits {
+      max_duration_ms: 300_000,
+      max_bytes: 256 * 1024 * 1024,
+      progress_interval: Duration::ZERO,
+    };
+    let mut state = TrackWorkerState::new_with_limits(
+      0,
+      &track_id,
+      manifest.dir().join(&track_id),
+      spec_16k_mono(),
+      &manifest,
+      &shared,
+      &vad,
+      limits,
+      Box::new(NonZeroDetector),
+    );
+    state.push_frame(s16_frame(8192, 320)).unwrap();
+    let snapshot = manifest.snapshot();
+    let chunk = &snapshot.tracks[0].chunks[0];
+    assert_eq!(chunk.duration_ms, Some(20));
+    assert_eq!(chunk.data_bytes, 640);
+    assert!(!chunk.finalized);
+    state.finish_active().unwrap();
+    let snapshot = manifest.snapshot();
+    let chunk = &snapshot.tracks[0].chunks[0];
+    assert_eq!(chunk.duration_ms, Some(20));
+    assert!(chunk.finalized);
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn worker_reports_unexpected_eof_but_keeps_finalized_chunk() {
+    let root = temp_dir("eof");
+    let device = device("mic-source", "Camera Mono");
+    let vad = fast_config();
+    let manifest =
+      ManifestStore::create(&root, std::slice::from_ref(&device), started_time(), &vad).unwrap();
+    let track_id = manifest.snapshot().tracks[0].id.clone();
+    let shared = TrackShared::new();
+    let stop_flag = AtomicBool::new(false);
+    let mut pcm = Vec::new();
+    for _ in 0..3 {
+      pcm.extend_from_slice(&s16_frame(8192, 320));
+    }
+    let error = run_track_worker_with_detector(
+      Cursor::new(pcm),
+      &spec_16k_mono(),
+      0,
+      &track_id,
+      &manifest,
+      &shared,
+      &vad,
+      &stop_flag,
+      ChunkLimits::default(),
+      Box::new(NonZeroDetector),
     )
     .unwrap_err();
     assert!(
@@ -1042,145 +1261,6 @@ mod tests {
     };
     assert!(error.to_string().contains("unsupported sample format"));
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
-    fs::remove_dir_all(root).unwrap();
-  }
-  #[test]
-  fn worker_uses_actual_bytes_for_partial_final_frame_duration() {
-    let root = temp_dir("partial");
-    let device = device("mic-source", "Camera Mono");
-    let manifest = ManifestStore::create(
-      &root,
-      std::slice::from_ref(&device),
-      started_time(),
-      &test_vad(),
-    )
-    .unwrap();
-    let track_id = manifest.snapshot().tracks[0].id.clone();
-    let shared = TrackShared::new();
-    let stop_flag = AtomicBool::new(true);
-    let spec = SampleSpec {
-      format: SampleFormat::S16Le,
-      channels: 1,
-      rate: 16000,
-    };
-    let mut pcm = Vec::new();
-    for _ in 0..3 {
-      pcm.extend_from_slice(&s16_frame(8192, 320));
-    }
-    pcm.extend_from_slice(&s16_frame(8192, 50));
-    run_track_worker(
-      Cursor::new(pcm),
-      &spec,
-      0,
-      &track_id,
-      &manifest,
-      &shared,
-      &test_vad(),
-      &stop_flag,
-    )
-    .unwrap();
-    let chunk = &manifest.snapshot().tracks[0].chunks[0];
-    assert_eq!(chunk.data_bytes, 3 * 640 + 100);
-    assert_eq!(chunk.duration_ms, Some(63));
-    fs::remove_dir_all(root).unwrap();
-  }
-
-  #[test]
-  fn worker_rotates_chunk_at_byte_limit() {
-    let root = temp_dir("byte-rotation");
-    let device = device("mic-source", "Camera Mono");
-    let vad = VadConfig {
-      frame_ms: 20,
-      pre_roll_ms: 20,
-      post_roll_ms: 20,
-      trigger_dbfs: -50.0,
-      release_dbfs: -55.0,
-    };
-    let manifest =
-      ManifestStore::create(&root, std::slice::from_ref(&device), started_time(), &vad).unwrap();
-    let track_id = manifest.snapshot().tracks[0].id.clone();
-    let shared = TrackShared::new();
-    let stop_flag = AtomicBool::new(true);
-    let spec = SampleSpec {
-      format: SampleFormat::S16Le,
-      channels: 1,
-      rate: 16000,
-    };
-    let frame = s16_frame(4096, 320);
-    let mut pcm = Vec::new();
-    for _ in 0..5 {
-      pcm.extend_from_slice(&frame);
-    }
-    let limits = ChunkLimits {
-      max_duration_ms: 300_000,
-      max_bytes: 1500,
-      progress_interval: Duration::from_secs(2),
-    };
-    run_track_worker_with_limits(
-      Cursor::new(pcm),
-      &spec,
-      0,
-      &track_id,
-      &manifest,
-      &shared,
-      &vad,
-      &stop_flag,
-      limits,
-    )
-    .unwrap();
-    let snapshot = manifest.snapshot();
-    let chunks = &snapshot.tracks[0].chunks;
-    assert_eq!(chunks.len(), 3);
-    assert_eq!(chunks[0].data_bytes, 1280);
-    assert_eq!(chunks[0].duration_ms, Some(40));
-    assert_eq!(chunks[1].data_bytes, 1280);
-    assert_eq!(chunks[1].duration_ms, Some(40));
-    assert_eq!(chunks[2].data_bytes, 640);
-    assert_eq!(chunks[2].duration_ms, Some(20));
-    assert!(chunks.iter().all(|chunk| chunk.data_bytes <= 1500));
-    fs::remove_dir_all(root).unwrap();
-  }
-
-  #[test]
-  fn open_chunk_progress_is_persisted_before_finalization() {
-    let root = temp_dir("progress");
-    let device = device("mic-source", "Camera Mono");
-    let vad = test_vad();
-    let manifest =
-      ManifestStore::create(&root, std::slice::from_ref(&device), started_time(), &vad).unwrap();
-    let track_id = manifest.snapshot().tracks[0].id.clone();
-    let shared = TrackShared::new();
-    let spec = SampleSpec {
-      format: SampleFormat::S16Le,
-      channels: 1,
-      rate: 16000,
-    };
-    let limits = ChunkLimits {
-      max_duration_ms: 300_000,
-      max_bytes: 256 * 1024 * 1024,
-      progress_interval: Duration::ZERO,
-    };
-    let mut state = TrackWorkerState::new_with_limits(
-      0,
-      &track_id,
-      manifest.dir().join(&track_id),
-      spec,
-      &manifest,
-      &shared,
-      &vad,
-      limits,
-    );
-    state.push_frame(s16_frame(8192, 320)).unwrap();
-    let snapshot = manifest.snapshot();
-    let chunk = &snapshot.tracks[0].chunks[0];
-    assert_eq!(chunk.duration_ms, Some(20));
-    assert_eq!(chunk.data_bytes, 640);
-    assert!(!chunk.finalized);
-    state.finish_active().unwrap();
-    let snapshot = manifest.snapshot();
-    let chunk = &snapshot.tracks[0].chunks[0];
-    assert_eq!(chunk.duration_ms, Some(20));
-    assert!(chunk.finalized);
     fs::remove_dir_all(root).unwrap();
   }
 }

@@ -34,12 +34,12 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
 | `src/main.rs` | Ratatui terminal init/restore and error exit |
 | `src/lib.rs` | Library module exports |
 | `src/pulse.rs` | `pactl` runner abstraction, JSON source/sink listing, `SampleSpec`/`SampleFormat`, `VirtualSink` provisioning and teardown |
-| `src/session.rs` | Timestamped session directory allocation, track ids/slugs, `SessionManifest`/`TrackManifest`/`ChunkManifest`, atomic manifest writes |
+| `src/session.rs` | Timestamped session directory allocation, track ids/slugs, manifest schema v2 (`SessionManifest`/`TrackManifest`/`ChunkManifest`/VAD config), atomic manifest writes |
 | `src/wav.rs` | Native-format WAV writer, header patch on flush, `sync_data` every 2 s, 300 s / 256 MiB chunk constants |
-| `src/vad.rs` | RMS/dBFS per format and `VadGate` state machine with pre-roll ring, hysteresis, and post-roll |
-| `src/recorder.rs` | `Recorder::start`/`stop`, one `parec` child + worker per selected source, chunk rotation, manifest progress updates, track status atomics |
+| `src/vad.rs` | `WebrtcVad` detector (native PCM → in-memory mono 16 kHz copy), `SpeechDetector` seam, RMS/dBFS per format, and `VadGate` state machine (pre-roll ring, candidate buffering, min utterance, RMS floor, trailing trim, flush) |
+| `src/recorder.rs` | `Recorder::start`/`stop`, one `parec` child + worker per selected source, WebRTC VAD gate wiring, buffered gate decisions, chunk rotation, manifest progress updates, track status atomics |
 | `src/tui.rs` | Picker/recording screens, key handling, virtual-sink lifecycle, fake-Pulse state tests |
-| `tests/live_pulse.rs` | Ignored end-to-end Pulse test: virtual sink ensure/teardown, generated tone playback into isolated sink, capture, silence/format checks |
+| `tests/live_pulse.rs` | Ignored end-to-end Pulse test: virtual sink ensure/teardown, generated tone playback into isolated sink, real WebRTC VAD-gated capture, format/level checks |
 
 ## Non-negotiable invariants
 
@@ -54,16 +54,30 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   than be converted. Adding a format requires updating `rms_dbfs` and WAV header mapping.
 - **Separate tracks per source.** Never mix selected sources into one file. Sources are
   frozen for the duration of a recording; selection changes happen only in the picker.
-- **Silence gate defaults are part of the behavior:** 20 ms frames, 1.5 s pre-roll,
-  1.5 s post-roll, trigger −50 dBFS, release −55 dBFS. Long silences are dropped, but the
-  pre-roll must include frames before the triggering frame and post-roll frames are
-  written before closing a segment. Chunk durations are derived from bytes written, not
-  nominal frame counts.
+- **Speech gate (STT-TTS-aligned defaults) is part of the behavior:** WebRTC VAD
+  (`webrtc-vad`, aggressiveness 2) classifies every 20 ms source frame; detection uses an
+  in-memory downmixed/16 kHz-resampled box-filter copy while saved PCM stays native.
+  Defaults: ring capacity = pre-roll 400 ms + confirmation 5 frames (100 ms), so up to
+  400 ms of pre-speech audio is retained; min utterance 15 speech frames (300 ms);
+  silence end 35 frames (700 ms); trailing trim 10 frames (200 ms kept from the start of
+  trailing silence); speech-frame RMS floor 0.008 linear (~−42 dBFS), averaged over
+  speech frames only. Config windows must be multiples of `frame_ms` and
+  `min_utterance_ms >= speech_start_ms`. Background noise, silence, short blips, and
+  below-floor candidates must emit no files. Pending/held frames are bounded in memory
+  (candidate cap 30 s per track) until qualification; `VadGate::flush` closes an emitted
+  active segment with trimmed trailing silence and discards non-qualifying candidates.
+  `GateDecision::Start` must never open over an existing chunk. Detector errors
+  propagate as `Result` and surface as track errors. Chunk durations are derived from
+  bytes written; `start_ms` and gate timing use nominal frame indices × rounded frame
+  sample counts.
 - **Chunk limits:** 300 s or 256 MiB (`MAX_CHUNK_DURATION_MS`, `MAX_CHUNK_BYTES`), well
   below the classic WAV 4 GiB RIFF limit. Rotation must not lose frames or reset the
   session timeline (`start_ms` stays relative to the session's captured-frame timeline).
-- **Manifest is atomic and self-consistent.** `manifest.json` is written via
-  `manifest.json.tmp` + rename; mutations happen under the store mutex. Chunk entries
+- **Manifest is atomic and self-consistent (schema version 2).** `manifest.json` is
+  written via `manifest.json.tmp` + rename; mutations happen under the store mutex. VAD
+  metadata stores the STT-TTS-style fields (`aggressiveness`, `pre_roll_ms`,
+  `speech_start_ms`, `silence_ms`, `min_utterance_ms`, `rms_floor`, `trailing_trim_ms`).
+  Chunk entries
   exist from open until close and record `file`, `start_ms`, `duration_ms`, `data_bytes`,
   and `finalized`. File layout:
   `notes/<YYYY-MM-DD_HH-MM-SS>[-N]/<NN>-<slug>/<seq:06>_<start_ms:09>ms.wav`.
@@ -94,8 +108,14 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   live monitoring, pause/resume, bookmarks, dynamic source changes, or STT pipeline.
 - No SIGTERM/SIGHUP graceful cleanup; periodic flushes keep chunks recoverable and the
   next open refreshes orphan sink modules.
-- Fixed VAD thresholds/limits; tuning and optional signal handling belong to a future
-  plan/change.
+- Fixed VAD parameters/limits (no UI/config file yet); tuning and optional signal
+  handling belong to a future plan/change.
+- `webrtc-vad` is a C-backed crate built through `cc`; a C compiler is a build
+  requirement. `SpeechDetector` lets unit tests inject deterministic decisions; keep
+  real WebRTC classification covered by the ignored live test (noise negative phase plus
+  tone positive phase).
+- Add any new native sample format to `decode_sample`/`rms_level` so VAD resampling and
+  RMS floor checks stay correct.
 - Pulse null-sink monitors only deliver frames while the sink is active; a track may
   start at `start_ms = 0` with no pre-roll if audio begins after recording starts.
 - Do not delete or rewrite files under `notes/`; recordings are user data. Keep notes
