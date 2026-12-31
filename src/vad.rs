@@ -14,6 +14,7 @@ pub const TRAILING_TRIM_MS: u32 = 200;
 pub const RMS_FLOOR: f64 = 0.008;
 pub const VAD_SAMPLE_RATE: u32 = 16_000;
 pub const MAX_CANDIDATE_MS: u32 = 30_000;
+const MAX_VAD_WINDOW_MS: u32 = 60_000;
 pub const SILENCE_FLOOR_DBFS: f64 = -120.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59,6 +60,17 @@ impl VadConfig {
     }
     if self.min_utterance_ms < self.speech_start_ms {
       bail!("VAD minimum utterance must be at least the speech-start window");
+    }
+    for (name, value) in [
+      ("pre_roll_ms", self.pre_roll_ms),
+      ("speech_start_ms", self.speech_start_ms),
+      ("silence_ms", self.silence_ms),
+      ("min_utterance_ms", self.min_utterance_ms),
+      ("trailing_trim_ms", self.trailing_trim_ms),
+    ] {
+      if value > MAX_VAD_WINDOW_MS {
+        bail!("VAD {name} must not exceed {MAX_VAD_WINDOW_MS} ms");
+      }
     }
     if !self.rms_floor.is_finite() || self.rms_floor < 0.0 {
       bail!("VAD rms_floor must be a finite non-negative value");
@@ -168,6 +180,7 @@ pub struct WebrtcVad {
 
 impl WebrtcVad {
   pub fn new(spec: SampleSpec, frame_ms: u32, aggressiveness: u8) -> Result<Self> {
+    spec.validate()?;
     if !matches!(frame_ms, 10 | 20 | 30) {
       bail!("WebRTC VAD requires 10, 20, or 30 ms frames");
     }
@@ -294,15 +307,18 @@ pub struct VadGate {
 }
 
 impl VadGate {
-  pub fn new(config: VadConfig) -> Self {
+  pub fn new(config: VadConfig) -> Result<Self> {
+    config.validate()?;
     let pre_roll_frames = config.pre_roll_frames();
     let speech_start_frames = config.speech_start_frames();
-    let ring_capacity = pre_roll_frames + speech_start_frames;
+    let ring_capacity = pre_roll_frames
+      .checked_add(speech_start_frames)
+      .ok_or_else(|| anyhow!("VAD ring capacity overflow"))?;
     let silence_frames = config.silence_frames();
     let min_utterance_frames = config.min_utterance_frames();
     let trailing_trim_frames = config.trailing_trim_frames();
     let max_candidate_frames = config.max_candidate_frames();
-    Self {
+    Ok(Self {
       config,
       ring_capacity,
       speech_start_frames,
@@ -315,7 +331,7 @@ impl VadGate {
         ring: VecDeque::with_capacity(ring_capacity),
         speech_run: 0,
       },
-    }
+    })
   }
 
   pub fn is_active(&self) -> bool {
@@ -518,7 +534,7 @@ mod tests {
   }
 
   fn speech_gate() -> VadGate {
-    VadGate::new(VadConfig::default())
+    VadGate::new(VadConfig::default()).unwrap()
   }
 
   fn fast_config() -> VadConfig {
@@ -577,6 +593,10 @@ mod tests {
       },
       VadConfig {
         min_utterance_ms: 80,
+        ..VadConfig::default()
+      },
+      VadConfig {
+        pre_roll_ms: 120_000,
         ..VadConfig::default()
       },
     ];
@@ -747,7 +767,7 @@ mod tests {
 
   #[test]
   fn pause_shorter_than_silence_flushes_held_frames_on_resume() {
-    let mut gate = VadGate::new(fast_config());
+    let mut gate = VadGate::new(fast_config()).unwrap();
     assert!(matches!(
       gate.push(frame(0), true, 0.25),
       GateDecision::Start { .. }
@@ -771,7 +791,7 @@ mod tests {
 
   #[test]
   fn flush_keeps_only_trailing_trim_of_held_silence() {
-    let mut gate = VadGate::new(fast_config());
+    let mut gate = VadGate::new(fast_config()).unwrap();
     assert!(matches!(
       gate.push(frame(0), true, 0.25),
       GateDecision::Start { .. }
@@ -912,5 +932,13 @@ mod tests {
         "background noise must not start recording: {decision:?}"
       );
     }
+  }
+  #[test]
+  fn vad_gate_new_rejects_invalid_config_without_panicking() {
+    let invalid = VadConfig {
+      frame_ms: 0,
+      ..VadConfig::default()
+    };
+    assert!(VadGate::new(invalid).is_err());
   }
 }

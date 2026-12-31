@@ -6,8 +6,10 @@ use crate::vad::{
 use crate::wav::{MAX_CHUNK_BYTES, MAX_CHUNK_DURATION_MS, WavChunkWriter};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Local};
+use std::any::Any;
 use std::fs;
 use std::io::Read;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -17,6 +19,7 @@ use std::time::{Duration, Instant};
 
 const PAREC_LATENCY_MSEC: u32 = 20;
 const READ_BUFFER_BYTES: usize = 8192;
+const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -247,22 +250,22 @@ impl Recorder {
       let spawn_result = thread::Builder::new()
         .name(format!("track-{track_index}"))
         .spawn(move || {
-          let result = run_track_worker(
-            stdout,
-            &spec_for_worker,
-            track_index,
-            &id_for_worker,
-            &manifest_for_worker,
+          supervise_worker(
+            || {
+              run_track_worker(
+                stdout,
+                &spec_for_worker,
+                track_index,
+                &id_for_worker,
+                &manifest_for_worker,
+                &shared_for_worker,
+                &vad_for_worker,
+                &stop_for_worker,
+              )
+            },
             &shared_for_worker,
-            &vad_for_worker,
-            &stop_for_worker,
+            &manifest_for_worker,
           );
-          if let Err(error) = result {
-            shared_for_worker.fail(format!("{error:#}"));
-          } else if shared_for_worker.state() != TrackState::Error {
-            shared_for_worker.set_active(false);
-            shared_for_worker.set_state(TrackState::Stopped);
-          }
         });
       match spawn_result {
         Ok(handle) => {
@@ -350,6 +353,35 @@ impl Recorder {
 impl Drop for Recorder {
   fn drop(&mut self) {
     let _ = self.stop();
+  }
+}
+
+fn panic_message(payload: Box<dyn Any + Send>) -> String {
+  if let Some(message) = payload.downcast_ref::<&str>() {
+    (*message).to_string()
+  } else if let Some(message) = payload.downcast_ref::<String>() {
+    message.clone()
+  } else {
+    "unknown panic payload".to_string()
+  }
+}
+
+fn supervise_worker<F>(run: F, shared: &TrackShared, manifest: &ManifestStore)
+where
+  F: FnOnce() -> Result<()>,
+{
+  match catch_unwind(AssertUnwindSafe(run)) {
+    Ok(Ok(())) => {
+      if shared.state() != TrackState::Error {
+        shared.set_active(false);
+        shared.set_state(TrackState::Stopped);
+      }
+    }
+    Ok(Err(error)) => shared.fail(format!("{error:#}")),
+    Err(payload) => {
+      shared.fail(format!("track worker panicked: {}", panic_message(payload)));
+      let _ = manifest.flush();
+    }
   }
 }
 
@@ -459,9 +491,9 @@ impl<'a> TrackWorkerState<'a> {
     vad_config: &VadConfig,
     limits: ChunkLimits,
     detector: Box<dyn SpeechDetector>,
-  ) -> Self {
+  ) -> Result<Self> {
     let frame_samples = ((spec.rate as u64 * vad_config.frame_ms as u64) + 500) / 1000;
-    Self {
+    Ok(Self {
       track_index,
       track_id,
       track_dir,
@@ -469,13 +501,13 @@ impl<'a> TrackWorkerState<'a> {
       frame_samples: frame_samples.max(1),
       manifest,
       shared,
-      gate: VadGate::new(vad_config.clone()),
+      gate: VadGate::new(vad_config.clone())?,
       detector,
       next_chunk_number: 1,
       active_chunk: None,
       limits,
       last_progress_update: Instant::now(),
-    }
+    })
   }
 
   fn open_chunk(&mut self, start_frame_index: u64) -> Result<ActiveChunk> {
@@ -637,6 +669,27 @@ impl<'a> TrackWorkerState<'a> {
   }
 }
 
+impl Drop for TrackWorkerState<'_> {
+  fn drop(&mut self) {
+    if let Some(chunk) = self.active_chunk.take() {
+      let data_bytes = chunk.writer.data_bytes();
+      let duration_ms = bytes_to_ms(data_bytes, &self.spec);
+      if let Some(manifest_index) = chunk.manifest_index
+        && let Err(error) =
+          self
+            .manifest
+            .finish_chunk(self.track_index, manifest_index, duration_ms, data_bytes)
+      {
+        self
+          .shared
+          .set_problem(format!("manifest update failed: {error:#}"));
+      }
+      self.shared.chunks_finished.fetch_add(1, Ordering::Relaxed);
+    }
+    self.shared.set_active(false);
+  }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_track_worker<R: Read>(
   reader: R,
@@ -676,10 +729,22 @@ fn run_track_worker_with_detector<R: Read>(
   limits: ChunkLimits,
   detector: Box<dyn SpeechDetector>,
 ) -> Result<()> {
+  spec.validate()?;
   vad_config.validate()?;
-  let block_align = spec.block_align() as usize;
+  let block_align = usize::try_from(spec.block_align())
+    .context("sample block alignment does not fit in memory address space")?;
   let frame_samples = (((spec.rate as u64 * vad_config.frame_ms as u64) + 500) / 1000).max(1);
-  let frame_bytes = frame_samples as usize * block_align;
+  let frame_samples_usize =
+    usize::try_from(frame_samples).context("frame sample count does not fit in memory")?;
+  let frame_bytes = frame_samples_usize
+    .checked_mul(block_align)
+    .ok_or_else(|| anyhow!("audio frame size overflow"))?;
+  if frame_bytes == 0 || frame_bytes > MAX_FRAME_BYTES {
+    bail!("audio frame size {frame_bytes} bytes exceeds supported limit ({MAX_FRAME_BYTES})");
+  }
+  let pending_capacity = frame_bytes
+    .checked_add(READ_BUFFER_BYTES)
+    .ok_or_else(|| anyhow!("audio buffer capacity overflow"))?;
   let track_dir = manifest.dir().join(track_id);
   shared.set_active(false);
 
@@ -693,8 +758,8 @@ fn run_track_worker_with_detector<R: Read>(
     vad_config,
     limits,
     detector,
-  );
-  let mut pending: Vec<u8> = Vec::with_capacity(frame_bytes + READ_BUFFER_BYTES);
+  )?;
+  let mut pending: Vec<u8> = Vec::with_capacity(pending_capacity);
   let mut read_buffer = vec![0u8; READ_BUFFER_BYTES];
 
   let read_result: Result<()> = (|| {
@@ -1188,7 +1253,8 @@ mod tests {
       &vad,
       limits,
       Box::new(NonZeroDetector),
-    );
+    )
+    .unwrap();
     state.push_frame(s16_frame(8192, 320)).unwrap();
     let snapshot = manifest.snapshot();
     let chunk = &snapshot.tracks[0].chunks[0];
@@ -1261,6 +1327,97 @@ mod tests {
     };
     assert!(error.to_string().contains("unsupported sample format"));
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    fs::remove_dir_all(root).unwrap();
+  }
+  #[test]
+  fn supervise_worker_turns_panic_into_track_error() {
+    let root = temp_dir("supervisor-panic");
+    let device = device("mic-source", "Camera Mono");
+    let manifest = ManifestStore::create(
+      &root,
+      std::slice::from_ref(&device),
+      started_time(),
+      &VadConfig::default(),
+    )
+    .unwrap();
+    let shared = TrackShared::new();
+    supervise_worker(
+      || -> Result<()> {
+        panic!("synthetic worker panic");
+      },
+      &shared,
+      &manifest,
+    );
+    assert_eq!(shared.state(), TrackState::Error);
+    assert!(!shared.is_active());
+    let problem = shared.problem().unwrap_or_default();
+    assert!(
+      problem.contains("track worker panicked"),
+      "problem={problem}"
+    );
+    assert!(
+      problem.contains("synthetic worker panic"),
+      "problem={problem}"
+    );
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn recorder_rejects_out_of_range_sample_spec() {
+    let root = temp_dir("spec-bounds");
+    let mut bad = device("weird", "Weird");
+    bad.sample_spec = Some(SampleSpec {
+      format: SampleFormat::S16Le,
+      channels: 33,
+      rate: 48000,
+    });
+    let error = match Recorder::start(&root, &[bad]) {
+      Ok(_) => panic!("expected out-of-range spec error"),
+      Err(error) => error,
+    };
+    assert!(error.to_string().contains("unsupported channel count"));
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    fs::remove_dir_all(root).unwrap();
+  }
+  #[test]
+  fn dropping_worker_state_finalizes_open_chunk() {
+    let root = temp_dir("drop-finalize");
+    let device = device("mic-source", "Camera Mono");
+    let vad = fast_config();
+    let manifest =
+      ManifestStore::create(&root, std::slice::from_ref(&device), started_time(), &vad).unwrap();
+    let track_id = manifest.snapshot().tracks[0].id.clone();
+    let shared = TrackShared::new();
+    let limits = ChunkLimits {
+      max_duration_ms: 300_000,
+      max_bytes: 256 * 1024 * 1024,
+      progress_interval: Duration::from_secs(2),
+    };
+    {
+      let mut state = TrackWorkerState::new_with_limits(
+        0,
+        &track_id,
+        manifest.dir().join(&track_id),
+        spec_16k_mono(),
+        &manifest,
+        &shared,
+        &vad,
+        limits,
+        Box::new(NonZeroDetector),
+      )
+      .unwrap();
+      state.push_frame(s16_frame(8192, 320)).unwrap();
+      assert!(shared.is_active());
+      // state drops here without finish_active, simulating an unwind.
+    }
+    let snapshot = manifest.snapshot();
+    let chunk = &snapshot.tracks[0].chunks[0];
+    assert!(chunk.finalized);
+    assert_eq!(chunk.data_bytes, 640);
+    assert_eq!(chunk.duration_ms, Some(20));
+    let path = manifest.dir().join(&chunk.file);
+    assert_eq!(fs::read(&path).unwrap().len(), 44 + 640);
+    assert_eq!(shared.state(), TrackState::Idle);
     fs::remove_dir_all(root).unwrap();
   }
 }

@@ -7,7 +7,11 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
+use signal_hook::SigId;
+use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -438,15 +442,18 @@ impl App {
     }
   }
 
-  fn run_session(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+  fn run_session(&mut self, terminal: &mut DefaultTerminal, shutdown: &AtomicBool) -> Result<()> {
     loop {
+      if shutdown.load(Ordering::Relaxed) {
+        break;
+      }
       terminal.draw(|frame| self.render(frame))?;
       if event::poll(POLL_INTERVAL)?
         && let Event::Key(key) = event::read()?
       {
         self.handle_key(key)?;
       }
-      if self.should_quit {
+      if self.should_quit || shutdown.load(Ordering::Relaxed) {
         break;
       }
     }
@@ -460,10 +467,57 @@ impl Drop for App {
   }
 }
 
-pub fn run_tui(terminal: &mut DefaultTerminal) -> Result<()> {
+pub struct ShutdownSignals {
+  flag: Arc<AtomicBool>,
+  ids: Vec<SigId>,
+}
+
+impl ShutdownSignals {
+  pub fn flag(&self) -> Arc<AtomicBool> {
+    self.flag.clone()
+  }
+}
+
+impl Drop for ShutdownSignals {
+  fn drop(&mut self) {
+    for id in self.ids.drain(..) {
+      let _ = signal_hook::low_level::unregister(id);
+    }
+  }
+}
+
+pub fn install_shutdown_signals() -> Result<ShutdownSignals> {
+  let flag = Arc::new(AtomicBool::new(false));
+  let mut ids = Vec::new();
+  let result = (|| -> Result<()> {
+    for (signal, exit_code) in [(SIGINT, 130), (SIGTERM, 143), (SIGHUP, 129)] {
+      ids.push(
+        signal_hook::flag::register_conditional_shutdown(signal, exit_code, flag.clone())
+          .with_context(|| format!("register forced shutdown handler for signal {signal}"))?,
+      );
+      ids.push(
+        signal_hook::flag::register(signal, flag.clone())
+          .with_context(|| format!("register shutdown flag handler for signal {signal}"))?,
+      );
+    }
+    Ok(())
+  })();
+  if let Err(error) = result {
+    for id in ids {
+      let _ = signal_hook::low_level::unregister(id);
+    }
+    return Err(error);
+  }
+  Ok(ShutdownSignals { flag, ids })
+}
+
+pub fn run_tui(terminal: &mut DefaultTerminal, shutdown: &AtomicBool) -> Result<()> {
+  if shutdown.load(Ordering::Relaxed) {
+    return Ok(());
+  }
   let mut app = App::new()?;
   terminal.hide_cursor()?;
-  let result = app.run_session(terminal);
+  let result = app.run_session(terminal, shutdown);
   app.shutdown();
   let _ = terminal.show_cursor();
   result
@@ -613,5 +667,29 @@ mod tests {
     assert_eq!(format_duration(Duration::from_secs(3661)), "01:01:01");
     assert_eq!(format_bytes(1024), "1.0 KiB");
     let _ = std::fs::remove_dir_all(test_notes_root());
+  }
+  #[test]
+  fn termination_signals_set_shutdown_flag() {
+    fn wait_for_flag(flag: &AtomicBool) -> bool {
+      for _ in 0..100 {
+        if flag.load(Ordering::SeqCst) {
+          return true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+      }
+      false
+    }
+
+    for signal in [SIGINT, SIGTERM, SIGHUP] {
+      let signals = install_shutdown_signals().unwrap();
+      let shutdown = signals.flag();
+      assert!(!shutdown.load(Ordering::SeqCst));
+      signal_hook::low_level::raise(signal).unwrap();
+      assert!(
+        wait_for_flag(&shutdown),
+        "signal {signal} did not set the shutdown flag"
+      );
+      drop(signals);
+    }
   }
 }

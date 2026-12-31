@@ -93,7 +93,8 @@ notes/
 
 - **Native formats only:** each source is captured at its own sample format, rate, and
   channel count; nothing is resampled or remixed. Supported WAV-mapped formats:
-  `s16le`, `s24le`, `s32le`, `float32le`. Unsupported sources are listed but disabled.
+  `s16le`, `s24le`, `s32le`, `float32le`. Sample specs are bounded to 1–384 kHz and
+  1–32 channels; unsupported or out-of-range sources are listed but disabled.
 - **Separate tracks:** each selected source gets its own `parec` process and worker
   thread; tracks are never mixed.
 - **Speech detection:** WebRTC VAD (`webrtc-vad`, aggressiveness 2) classifies each
@@ -155,8 +156,14 @@ noise.
 - No live playback/monitoring of selected sources while recording.
 - No pause/resume, chapter marks, compressed codecs, or STT transcription in this
   version; the manifest and separate tracks are structured for later STT consumption.
-- Fixed VAD parameters and chunk limits; no signal handlers for SIGTERM/SIGHUP (periodic
-  flushes still keep chunks recoverable; the next open refreshes orphan sink modules).
+- Fixed VAD parameters and chunk limits; SIGINT/SIGTERM/SIGHUP trigger graceful
+  shutdown (stop/join workers, finalize chunks, unload the virtual sink, restore the
+  terminal). SIGQUIT/SIGKILL and power loss still rely on periodic flushes and next-open
+  sink cleanup.
+- Track workers are supervised: a worker panic marks that track `error`, finalizes its
+  open chunk, and keeps the TUI and other tracks running; main-thread panics restore the
+  terminal via Ratatui's panic hook. A second SIGINT/SIGTERM/SIGHUP during cleanup forces
+  immediate exit.
 - A pending VAD candidate can buffer up to 30 s per track in memory before it is
   discarded; this caps RAM if something continuously passes WebRTC VAD without
   reaching the RMS floor/minimum-speech rules.

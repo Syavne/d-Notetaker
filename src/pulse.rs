@@ -6,6 +6,8 @@ use std::sync::Arc;
 pub const VIRTUAL_SINK_NAME: &str = "DNotetakerSink";
 pub const VIRTUAL_SINK_DESCRIPTION: &str = "d-Notetaker-Virtual-Sink";
 const LOOPBACK_LATENCY_MSEC: u32 = 20;
+pub const MAX_SAMPLE_RATE: u32 = 384_000;
+pub const MAX_CHANNELS: u16 = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SampleFormat {
@@ -78,14 +80,29 @@ impl SampleSpec {
     let rate: u32 = rate_text
       .parse()
       .with_context(|| format!("invalid sample rate in {value:?}"))?;
-    if channels == 0 || rate == 0 {
-      bail!("sample specification has zero channels or rate: {value:?}");
-    }
-    Ok(Self {
+    let spec = Self {
       format,
       channels,
       rate,
-    })
+    };
+    spec.validate()?;
+    Ok(spec)
+  }
+
+  pub fn validate(&self) -> Result<()> {
+    if self.channels == 0 || self.channels > MAX_CHANNELS {
+      bail!(
+        "unsupported channel count {} (allowed 1-{MAX_CHANNELS})",
+        self.channels
+      );
+    }
+    if self.rate == 0 || self.rate > MAX_SAMPLE_RATE {
+      bail!(
+        "unsupported sample rate {} Hz (allowed 1-{MAX_SAMPLE_RATE})",
+        self.rate
+      );
+    }
+    Ok(())
   }
 
   pub fn block_align(&self) -> u32 {
@@ -97,7 +114,9 @@ impl SampleSpec {
   }
 
   pub fn frame_bytes_for_ms(&self, ms: u32) -> usize {
-    self.frames_for_ms(ms).max(1) as usize * self.block_align() as usize
+    usize::try_from(self.frames_for_ms(ms).max(1))
+      .unwrap_or(usize::MAX)
+      .saturating_mul(self.block_align() as usize)
   }
 
   pub fn text(&self) -> String {
@@ -144,17 +163,19 @@ pub struct Device {
 
 impl Device {
   pub fn sample_spec(&self) -> Result<SampleSpec> {
-    self.sample_spec.ok_or_else(|| {
+    let spec = self.sample_spec.ok_or_else(|| {
       anyhow!(
         "unsupported sample format for {}: {}",
         self.description,
         self.raw_sample_spec
       )
-    })
+    })?;
+    spec.validate()?;
+    Ok(spec)
   }
 
   pub fn is_supported(&self) -> bool {
-    self.sample_spec.is_some()
+    self.sample_spec.is_some_and(|spec| spec.validate().is_ok())
   }
 
   pub fn spec_text(&self) -> String {
@@ -714,5 +735,17 @@ mod tests {
       c.first().map(String::as_str) == Some("unload-module")
         && c.get(1).map(String::as_str) == Some("7")
     }));
+  }
+  #[test]
+  fn sample_spec_rejects_out_of_range_rate_and_channels() {
+    assert!(SampleSpec::parse("s16le 33ch 48000Hz").is_err());
+    assert!(SampleSpec::parse("s16le 2ch 384001Hz").is_err());
+    assert!(SampleSpec::parse("s16le 32ch 384000Hz").is_ok());
+    let mut spec = SampleSpec::parse("s16le 2ch 48000Hz").unwrap();
+    spec.channels = 33;
+    assert!(spec.validate().is_err());
+    spec = SampleSpec::parse("s16le 2ch 48000Hz").unwrap();
+    spec.rate = 0;
+    assert!(spec.validate().is_err());
   }
 }

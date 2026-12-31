@@ -31,14 +31,14 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
 
 | File | Responsibility |
 |---|---|
-| `src/main.rs` | Ratatui terminal init/restore and error exit |
+| `src/main.rs` | Ratatui terminal init with restore-on-error, track-worker panic hook filter, error exit |
 | `src/lib.rs` | Library module exports |
-| `src/pulse.rs` | `pactl` runner abstraction, JSON source/sink listing, `SampleSpec`/`SampleFormat`, `VirtualSink` provisioning and teardown |
+| `src/pulse.rs` | `pactl` runner abstraction, JSON source/sink listing, bounded `SampleSpec`/`SampleFormat` (1–384 kHz, 1–32 channels), `VirtualSink` provisioning and teardown |
 | `src/session.rs` | Timestamped session directory allocation, track ids/slugs, manifest schema v2 (`SessionManifest`/`TrackManifest`/`ChunkManifest`/VAD config), atomic manifest writes |
 | `src/wav.rs` | Native-format WAV writer, header patch on flush, `sync_data` every 2 s, 300 s / 256 MiB chunk constants |
 | `src/vad.rs` | `WebrtcVad` detector (native PCM → in-memory mono 16 kHz copy), `SpeechDetector` seam, RMS/dBFS per format, and `VadGate` state machine (pre-roll ring, candidate buffering, min utterance, RMS floor, trailing trim, flush) |
-| `src/recorder.rs` | `Recorder::start`/`stop`, one `parec` child + worker per selected source, WebRTC VAD gate wiring, buffered gate decisions, chunk rotation, manifest progress updates, track status atomics |
-| `src/tui.rs` | Picker/recording screens, key handling, virtual-sink lifecycle, fake-Pulse state tests |
+| `src/recorder.rs` | `Recorder::start`/`stop`, one `parec` child + supervised worker per selected source, checked frame allocation, WebRTC VAD gate wiring, buffered gate decisions, chunk rotation, manifest progress updates, track status atomics |
+| `src/tui.rs` | Picker/recording screens, key handling, virtual-sink lifecycle, signal-hook shutdown flag, fake-Pulse state tests |
 | `tests/live_pulse.rs` | Ignored end-to-end Pulse test: virtual sink ensure/teardown, generated tone playback into isolated sink, real WebRTC VAD-gated capture, format/level checks |
 
 ## Non-negotiable invariants
@@ -90,6 +90,16 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
 - **TUI cleanup:** `App::shutdown`, `VirtualSink::drop`, and `Recorder::drop` clean up on
   normal paths, errors, and panics. Keep `recorder.stop()` idempotent and kill/join all
   `parec` children. Do not add live playback/monitoring without explicit product approval.
+- **Crash hardening:** `SampleSpec::parse`/`validate` bounds rate to 1–384 kHz and
+  channels to 1–32; recorder frame sizing uses checked math and a 4 MiB cap; `VadGate::new`
+  returns `Result` after `VadConfig::validate`; each track worker runs under
+  `catch_unwind`, converting panics to `TrackState::Error` and finalizing any open chunk
+  in `TrackWorkerState::drop`; the main panic hook filters `track-*` threads so worker
+  panics do not restore/corrupt the TUI; `VadConfig` caps windows at 60 s and `VadGate::new`
+  uses checked ring capacity; `main` restores the terminal if `try_init` fails; shutdown
+  signals are registered before terminal init, SIGINT/SIGTERM/SIGHUP set a shared flag
+  polled by the TUI loop so recording stops, chunks finalize, sink modules unload, and the
+  terminal restores; a second signal force-exits and the handler guard unregisters on drop.
 
 ## TUI contract
 
@@ -106,10 +116,10 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
 
 - Linux + PulseAudio/PipeWire-Pulse only; no cross-platform backends, compressed codecs,
   live monitoring, pause/resume, bookmarks, dynamic source changes, or STT pipeline.
-- No SIGTERM/SIGHUP graceful cleanup; periodic flushes keep chunks recoverable and the
-  next open refreshes orphan sink modules.
-- Fixed VAD parameters/limits (no UI/config file yet); tuning and optional signal
-  handling belong to a future plan/change.
+- SIGINT/SIGTERM/SIGHUP are handled gracefully via `signal-hook`; SIGQUIT/SIGKILL and
+  power loss still rely on periodic chunk flushes and next-open sink refresh.
+- Fixed VAD parameters/limits (no UI/config file yet); tuning belongs to a future
+  plan/change. External `pactl` calls and blocking disk sync still have no timeouts.
 - `webrtc-vad` is a C-backed crate built through `cc`; a C compiler is a build
   requirement. `SpeechDetector` lets unit tests inject deterministic decisions; keep
   real WebRTC classification covered by the ignored live test (noise negative phase plus
