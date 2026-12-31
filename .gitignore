@@ -1,0 +1,13 @@
+# Rust build output
+/target/
+
+# Recorded audio and session metadata
+/notes/
+
+# Local plans and evidence scratch
+.omo/
+
+# Editors / OS
+*.swp
+*.swo
+.DS_Store

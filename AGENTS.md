@@ -1,0 +1,103 @@
+# d-Notetaker — repository guide
+
+Linux-only Rust TUI that records multiple PulseAudio / PipeWire-Pulse inputs and
+output monitors as separate native-format tracks. Audio preservation is the primary
+objective; silence gating and crash-safe chunked WAV output are part of that contract.
+Global `~/.pi/agent/AGENTS.md` applies; this file adds repo-specific rules.
+
+## Run and verify
+
+Run from the directory where `notes/` should be created:
+
+```sh
+cargo run --release
+```
+
+| Purpose | Command |
+|---|---|
+| Format check | `cargo fmt --check` (2-space indent via `rustfmt.toml`) |
+| Lint | `cargo clippy --all-targets -- -D warnings` |
+| Unit tests | `cargo test` |
+| Full build | `cargo build` |
+| Live Pulse smoke (ignored by default) | `cargo test --test live_pulse -- --ignored` |
+| Narrow module gates | `cargo test --lib pulse::`, `session::`, `wav::`, `vad::`, `recorder::`, `tui::` |
+
+The ignored live test needs PulseAudio/PipeWire-Pulse, `pactl`, `parec`, and `paplay`.
+It creates an isolated pid-named null sink (no audible loopback) and removes it on
+normal exit/panic. Never use real microphones or play audio to physical outputs in
+automated tests; use synthetic PCM with the worker functions or isolated null sinks.
+
+## Code map
+
+| File | Responsibility |
+|---|---|
+| `src/main.rs` | Ratatui terminal init/restore and error exit |
+| `src/lib.rs` | Library module exports |
+| `src/pulse.rs` | `pactl` runner abstraction, JSON source/sink listing, `SampleSpec`/`SampleFormat`, `VirtualSink` provisioning and teardown |
+| `src/session.rs` | Timestamped session directory allocation, track ids/slugs, `SessionManifest`/`TrackManifest`/`ChunkManifest`, atomic manifest writes |
+| `src/wav.rs` | Native-format WAV writer, header patch on flush, `sync_data` every 2 s, 300 s / 256 MiB chunk constants |
+| `src/vad.rs` | RMS/dBFS per format and `VadGate` state machine with pre-roll ring, hysteresis, and post-roll |
+| `src/recorder.rs` | `Recorder::start`/`stop`, one `parec` child + worker per selected source, chunk rotation, manifest progress updates, track status atomics |
+| `src/tui.rs` | Picker/recording screens, key handling, virtual-sink lifecycle, fake-Pulse state tests |
+| `tests/live_pulse.rs` | Ignored end-to-end Pulse test: virtual sink ensure/teardown, generated tone playback into isolated sink, capture, silence/format checks |
+
+## Non-negotiable invariants
+
+- **Audio first.** Capture workers write directly to disk and never wait on the TUI or
+  future STT consumers. Do not add unbounded queues or hold whole recordings in memory.
+  Keep chunk files valid while open: flush data and patch the WAV header on every 64 KiB
+  buffer flush and `sync_data` every 2 s. Persist open-chunk progress in the manifest
+  every 2 s with `finalized: false`.
+- **Native fidelity.** Do not resample, remix channels, or request a format/rate/channel
+  count different from the source's native `sample_specification`. Supported formats are
+  `s16le`, `s24le`, `s32le`, `float32le`; unsupported sources must stay unselectable rather
+  than be converted. Adding a format requires updating `rms_dbfs` and WAV header mapping.
+- **Separate tracks per source.** Never mix selected sources into one file. Sources are
+  frozen for the duration of a recording; selection changes happen only in the picker.
+- **Silence gate defaults are part of the behavior:** 20 ms frames, 1.5 s pre-roll,
+  1.5 s post-roll, trigger −50 dBFS, release −55 dBFS. Long silences are dropped, but the
+  pre-roll must include frames before the triggering frame and post-roll frames are
+  written before closing a segment. Chunk durations are derived from bytes written, not
+  nominal frame counts.
+- **Chunk limits:** 300 s or 256 MiB (`MAX_CHUNK_DURATION_MS`, `MAX_CHUNK_BYTES`), well
+  below the classic WAV 4 GiB RIFF limit. Rotation must not lose frames or reset the
+  session timeline (`start_ms` stays relative to the session's captured-frame timeline).
+- **Manifest is atomic and self-consistent.** `manifest.json` is written via
+  `manifest.json.tmp` + rename; mutations happen under the store mutex. Chunk entries
+  exist from open until close and record `file`, `start_ms`, `duration_ms`, `data_bytes`,
+  and `finalized`. File layout:
+  `notes/<YYYY-MM-DD_HH-MM-SS>[-N]/<NN>-<slug>/<seq:06>_<start_ms:09>ms.wav`.
+  Local and UTC session start times are stored in `manifest.json`.
+- **Virtual sink lifecycle:** `VirtualSink::ensure` owns `DNotetakerSink` (null sink)
+  plus its monitor-to-default-sink loopback (20 ms latency), reusing an orphaned
+  matching null sink and refreshing the loopback. Load a replacement loopback before
+  unloading the old one; unload a newly created sink if loopback loading fails. `Drop`
+  tears down modules owned by this instance. The sink name is single-instance only.
+- **TUI cleanup:** `App::shutdown`, `VirtualSink::drop`, and `Recorder::drop` clean up on
+  normal paths, errors, and panics. Keep `recorder.stop()` idempotent and kill/join all
+  `parec` children. Do not add live playback/monitoring without explicit product approval.
+
+## TUI contract
+
+- Picker: `↑/↓` move, `Space` toggle (unsupported formats refuse with a message),
+  `a` toggle all supported, `Enter`/`r` start recording, `f` refresh sources,
+  `q`/`Esc`/`Ctrl-C` quit.
+- Recording: sources locked; `s`/`Enter` stop and return to picker;
+  `q`/`Ctrl-C` stop and quit. Stopping finalizes all open chunks.
+- Empty selection, unsupported source, provisioning failure, and track errors are shown
+  in-app; do not panic the TUI for recoverable PulseAudio errors.
+- `notes/` is always relative to the launch working directory and is gitignored.
+
+## Boundaries and current limitations
+
+- Linux + PulseAudio/PipeWire-Pulse only; no cross-platform backends, compressed codecs,
+  live monitoring, pause/resume, bookmarks, dynamic source changes, or STT pipeline.
+- No SIGTERM/SIGHUP graceful cleanup; periodic flushes keep chunks recoverable and the
+  next open refreshes orphan sink modules.
+- Fixed VAD thresholds/limits; tuning and optional signal handling belong to a future
+  plan/change.
+- Pulse null-sink monitors only deliver frames while the sink is active; a track may
+  start at `start_ms = 0` with no pre-roll if audio begins after recording starts.
+- Do not delete or rewrite files under `notes/`; recordings are user data. Keep notes
+  and `.omo/` out of git (already ignored). Update this file and `README.md` when
+  behavior, keybindings, formats, paths, or limits change.
