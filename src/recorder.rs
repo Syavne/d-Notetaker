@@ -555,6 +555,18 @@ impl Recorder {
     self.transcript_shared.clone()
   }
 
+  /// Audio bytes sitting in the recogniser queue right now (0 when transcription is off).
+  /// The recording screen shows this so the operator can see the backlog that the fixed
+  /// stop budget (`TRANSCRIPT_SHUTDOWN_BUDGET`) has to drain before it starts dropping
+  /// the newest turns. The drop counter, not this gauge, is the loss indicator.
+  pub fn transcript_backlog_bytes(&self) -> u64 {
+    self
+      .transcript
+      .as_ref()
+      .and_then(|worker| worker.queue())
+      .map_or(0, |queue| queue.queued_bytes())
+  }
+
   pub fn transcript_path(&self) -> PathBuf {
     transcript_path(self.manifest.dir())
   }
@@ -835,12 +847,16 @@ fn run_diarizer(
     let result = match event {
       DiarEvent::Frame(frame) => splitter.push_frame(frame),
       DiarEvent::SegmentClosed => splitter.end_segment(),
+      DiarEvent::SessionEnd => splitter.end_session(),
     };
     if let Err(error) = result {
       shared.set_problem(format!("live splitting error: {error:#}"));
     }
   }
-  splitter.end_segment()
+  // Channel closed without an explicit `SessionEnd` (queue full / disconnected sender):
+  // `end_session` is idempotent, so the turn that the `SessionEnd` event already closed
+  // is published once with `session_end`.
+  splitter.end_session()
 }
 
 fn build_parec_command(device: &Device, spec: &SampleSpec) -> Command {
@@ -997,7 +1013,7 @@ impl<'a> TrackWorkerState<'a> {
     Ok(())
   }
 
-  fn apply_gate_decision(&mut self, decision: GateDecision) -> Result<()> {
+  fn apply_gate_decision(&mut self, decision: GateDecision, close_event: DiarEvent) -> Result<()> {
     match decision {
       GateDecision::Idle => {
         self.shared.set_active(false);
@@ -1020,7 +1036,7 @@ impl<'a> TrackWorkerState<'a> {
       }
       GateDecision::Close { frames } => {
         self.write_gate_frames(frames)?;
-        self.send_diarizer_event(DiarEvent::SegmentClosed);
+        self.send_diarizer_event(close_event);
         if let Some(chunk) = self.active_chunk.take() {
           self.finish_chunk(chunk)?;
         }
@@ -1063,9 +1079,12 @@ impl<'a> TrackWorkerState<'a> {
   fn finish_active(&mut self) -> Result<()> {
     let flush_decision = self.gate.flush();
     let already_closed = matches!(&flush_decision, GateDecision::Close { .. });
-    self.apply_gate_decision(flush_decision)?;
+    // The track worker's final flush, whether the stop flag or a stream error ended the
+    // stream: it always closes the diarizer's open turn as `session_end`, never as an
+    // ordinary VAD `SegmentClosed`.
+    self.apply_gate_decision(flush_decision, DiarEvent::SessionEnd)?;
     if !already_closed {
-      self.send_diarizer_event(DiarEvent::SegmentClosed);
+      self.send_diarizer_event(DiarEvent::SessionEnd);
     }
     if let Some(chunk) = self.active_chunk.take() {
       self.finish_chunk(chunk)?;
@@ -1131,7 +1150,7 @@ impl<'a> TrackWorkerState<'a> {
     let rms = rms_level(self.spec.format, &frame);
     let is_speech = self.detector.is_speech(&frame)?;
     let decision = self.gate.push(frame, is_speech, rms);
-    self.apply_gate_decision(decision)
+    self.apply_gate_decision(decision, DiarEvent::SegmentClosed)
   }
 }
 
@@ -1302,6 +1321,7 @@ fn run_track_worker_full<R: Read>(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::diarization::{FinalizedTurn, SplitReason};
   use crate::pulse::{DeviceKind, SampleFormat};
   use crate::session::ManifestStore;
   use crate::transcribe::{Transcribed, Transcriber};
@@ -1964,6 +1984,77 @@ mod tests {
     fn embed(&self, _samples_16k: &[f32]) -> Result<Vec<f32>> {
       Ok(vec![1.0, 0.0, 0.0])
     }
+  }
+
+  /// Collects the turns the diarizer publishes for one track, so a test can read the
+  /// provenance a transcript worker would receive.
+  #[derive(Default)]
+  struct PublishedTurns(Mutex<Vec<FinalizedTurn>>);
+
+  impl TurnSink for PublishedTurns {
+    fn publish(&self, turn: &FinalizedTurn) {
+      self.0.lock().unwrap().push(turn.clone());
+    }
+  }
+
+  /// The stop path, not a direct `end_session()` call: the track worker's final flush
+  /// closes the diarizer's open turn as `session_end`, never as a VAD segment close.
+  #[test]
+  fn split_reason_sites_session_end_comes_from_the_track_worker_flush() {
+    let root = temp_dir("session-end-reason");
+    let device = device("mic-source", "Camera Mono");
+    let vad = fast_config();
+    let manifest = Arc::new(
+      ManifestStore::create(&root, std::slice::from_ref(&device), started_time(), &vad).unwrap(),
+    );
+    let track_id = manifest.snapshot().tracks[0].id.clone();
+    let shared = Arc::new(TrackShared::new());
+    let sink = Arc::new(PublishedTurns::default());
+    let (sender, handle) = spawn_diarizer(
+      spec_16k_mono(),
+      vad.frame_ms,
+      Arc::new(ConstantEmbedder),
+      manifest.clone(),
+      0,
+      track_id.clone(),
+      shared.clone(),
+      Some(sink.clone() as Arc<dyn TurnSink>),
+      None,
+    )
+    .unwrap();
+    let stop_flag = AtomicBool::new(true);
+    let mut pcm = Vec::new();
+    for _ in 0..20 {
+      pcm.extend_from_slice(&s16_frame(8192, 320));
+    }
+    run_track_worker_with_diarizer_for_test(
+      Cursor::new(pcm),
+      &spec_16k_mono(),
+      &manifest,
+      &shared,
+      &vad,
+      &stop_flag,
+      Some(sender),
+    )
+    .unwrap();
+    handle.join().unwrap();
+    let published = sink.0.lock().unwrap().clone();
+    assert_eq!(published.len(), 1, "{published:?}");
+    let turn = &published[0];
+    assert_eq!(
+      turn.split_reason,
+      SplitReason::SessionEnd,
+      "stopping stamps session_end on the published turn"
+    );
+    assert_eq!(turn.turn_seq, 1, "first intervention on this track");
+    assert_eq!(turn.segment_seq, 1);
+    assert_eq!(turn.gap_before_ms, 0, "no predecessor on this track");
+    assert!(turn.file.contains("000001_S1_"), "{}", turn.file);
+    let intervention = &manifest.snapshot().tracks[0].interventions[0];
+    assert_eq!(intervention.file, turn.file);
+    assert!(intervention.finalized, "the intervention still finalizes");
+    assert!(shared.problem().is_none(), "{:?}", shared.problem());
+    fs::remove_dir_all(root).unwrap();
   }
 
   #[test]

@@ -34,7 +34,11 @@ with defaults (pinned models + EN fixture) and asserts VAD output, non-empty tex
 recognizes the EN fixture (`contains("meeting")`), `en` language ID with `en`+`es`
 in-scope mass above 0.5, a sub-floor clip rejected unpadded and accepted through
 `pad_centered`, and TitaNet drift `< 1e-3` across the ASR model load (an `es-*` override
-is also checked for `es` and in-scope mass); exact fixture text and language belong to
+is also checked for `es` and in-scope mass); it also prints the pinned model's measured
+timestamp capability as `TIMING_CAPABILITY timestamp_kind=… max_timestamp_kind=…
+token_timings=yes|no` (parakeet-ultra: `Token`/`Token`/`yes`, so word-level timing is
+available without a second pass — the basis for the segment-then-label option), and the
+verdict line is part of the gate; exact fixture text and language belong to
 the ignored `live_transcribe` gate. It must keep building and running. CMake and a C++ compiler are
 build requirements (`transcribe-cpp` builds its vendored ggml with CMake, or links a prebuilt
 install prefix via `TRANSCRIBE_DIR`; `webrtc-vad` goes through `cc`).
@@ -42,8 +46,11 @@ install prefix via `TRANSCRIBE_DIR`; `webrtc-vad` goes through `cc`).
 The ignored live test needs PulseAudio/PipeWire-Pulse, `pactl`, `parec`, and `paplay`.
 It creates an isolated pid-named null sink (no audible loopback) and removes it on
 normal exit/panic, then plays the English speech fixture into that sink in a second
-session and asserts at least one non-empty `transcript.jsonl` line — the only end-to-end
-proof of the VAD → diarizer → intervention → transcript-worker chain. That transcript phase
+session — twice, stopping 100 ms after the second so that turn is still open at
+`Recorder::stop` — and asserts two non-empty `transcript.jsonl` lines whose `split_reason`
+proves both line-ends (`segment_close` and the stop flush's `session_end`), with
+`turn_seq`/`segment_seq` continuous and `gap_before_ms` equal to the real inter-segment gap —
+the only end-to-end proof of the VAD → diarizer → intervention → transcript-worker chain. That transcript phase
 is skipped with a printed reason, never failed, when the pinned ASR GGUF cannot be resolved:
 the raw chunk and finalized-intervention assertions (the audio contract) never depend on the
 ASR assets, so a machine without them must still be able to run the audio gate. Never use real microphones or play audio to physical outputs in
@@ -66,7 +73,7 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
 | `src/diarization.rs` | `SherpaSpeakerEmbedder` (TitaNet-small ONNX), `SpeakerEmbedder` seam, online per-track speaker clusters, streaming `LiveSplitter` (islands, pauses, padding, intervention rotation), intervention writer |
 | `src/recorder.rs` | `Recorder::start_with_options`/`stop`, one `parec` child + supervised raw worker per source, bounded diarizer channel + supervised diarizer thread, raw-first writes, checked frame allocation, VAD wiring, native log/stderr capture lifecycle, chunk rotation, track status atomics |
 | `src/tui.rs` | Picker/recording screens, live-split checkbox under sources, transcript pane, `Mode::Review` review screen, key handling, virtual-sink lifecycle, signal-hook shutdown flag, fake-Pulse state tests |
-| `tests/live_pulse.rs` | Ignored end-to-end Pulse test: virtual sink ensure/teardown, noise/tone playback into isolated sink, WebRTC VAD capture, raw chunk + finalized intervention checks, second session asserting a non-empty `transcript.jsonl` line |
+| `tests/live_pulse.rs` | Ignored end-to-end Pulse test: virtual sink ensure/teardown, noise/tone playback into isolated sink, WebRTC VAD capture, raw chunk + finalized intervention checks, second session playing two utterances and asserting two `transcript.jsonl` lines whose `split_reason` proves both line-ends (`segment_close` for the utterance that finished before stop, `session_end` for the turn the stop flush closed) |
 | `tests/live_transcribe.rs` | Ignored pinned-GGUF ASR check against `tests/fixtures/asr/` (exact EN/ES text and language, in-scope mass, sub-floor padding through `ParakeetTranscriber`) |
 | `tests/live_speakers.rs` | Ignored real-store matcher check reporting self/cross score bands and unmatched controls |
 | `tests/live_native_log.rs` | Ignored gate: pinned parakeet/ecapa load and decode diagnostics plus direct fd 2 capture land in `native.log` |
@@ -75,7 +82,8 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
 | `tests/fixtures/asr/` | Pinned synthetic EN/ES speech WAVs + provenance manifest for the ASR gates |
 | `tests/live_diarization.rs` | Ignored real-model streaming check on a WAV chunk (`DNOTETAKER_DIARIZATION_WAV`), e.g. chunk 344 → 3 speakers |
 | `examples/diarize_bench.rs` | Dry-run WAV → turn JSON runner for tuning (`DIAR_*` env overrides) |
-| `tools/diarization/` | Local STT-TTS anonymized benchmark exporter + metrics evaluator; artifacts stay in gitignored `notes/`; methodology/findings in `docs/TUNING.md` |
+| `examples/transcript_bench.rs` | Offline ASR bench on a real session's interventions: per-turn realtime factor (p50/p95) on the production path and a simulated stop-budget drain |
+| `tools/diarization/` | Local STT-TTS anonymized benchmark exporter + metrics evaluator (`pad_sweep.py` compares diarization-pad candidates against the guardrail rule); artifacts stay in gitignored `notes/`; methodology/findings in `docs/TUNING.md` |
 | `docs/MODELS.md` | Single source for each model asset's size, sha256, license, pinned artifact URL, upstream revision, and attribution/modification notice; `docs/licenses/` (model texts) and `docs/model-notices/` hold the verbatim texts it pins |
 | `THIRD_PARTY_NOTICES.md` | Third-party **code** inventory (native components + direct crates) with its own `docs/licenses/` copies; defers all model facts to `docs/MODELS.md` |
 
@@ -123,7 +131,16 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   `<NN>-<slug>/interventions/<seq:06>_<speaker>_<start_ms:09>ms.wav`, and the session-level
   `transcript.jsonl` (created on the first recognized turn; one JSON object per line with
   `track_id`, `file`, `speaker`, optional `speaker_id`/`speaker_name`/`speaker_score`,
-  `start_ms`, `duration_ms`, `lang`, `lang_prob`, optional `in_scope_prob`, `text`), and the session-level
+  `start_ms`, `duration_ms`, `lang`, `lang_prob`, optional `in_scope_prob`, optional
+  provenance `turn_seq` (the intervention sequence that names the WAV), `segment_seq` (the
+  VAD segment on that track from 1; a jump counts segments that produced no line),
+  `gap_before_ms` (post-pad gap to the previous finalized turn on the same track, 0 for the
+  first turn and for contiguous files — not necessarily to the previous line, because a turn
+  with empty recognition or a queue drop writes none) and `split_reason` (why the line
+  ended: `speaker_change`, `pause` (only reachable with a non-default `merge_gap_ms` below
+  the VAD silence window), `rotation`, `segment_close`, `session_end`); those four are
+  absent in files written before they existed, and lines written now always carry them),
+  `text`), and the session-level
   `native.log` (that session's `transcribe-cpp`/ggml diagnostics and captured fd 2 writes,
   one `UTC-ms stamp level [source] message` physical line per message/fragment; diagnostic
   only and never read back). Local and UTC
@@ -133,7 +150,12 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   still share a mutex and brief fsync contention with diarizer metadata is possible.
   Live splitting uses a size-bounded `sync_channel` (target 8 MiB, 16–1024 frames) with
   `try_send`, a supervised `track-diarizer-*` thread, and `LiveSplitter` island logic
-  (pause split 200 ms, min turn 300 ms, merge gap 1 s within a VAD segment, pad 40 ms,
+  (pause split 200 ms, min turn 300 ms, merge gap 1 s within a VAD segment, pad 40 ms —
+  kept by the committed {40,160} sweep as a regression guardrail, not an ASR-quality proof:
+  `tools/diarization/pad_sweep.py` measured boundary F1 0.5295 vs 0.5227, DER 0.0323 vs
+  0.0299 and an under-500 ms clip share of 0.0131 vs 0.0037 for 40 vs 160 ms, and 160 ms
+  failed the strictly-better-F1 rule; on real meeting audio 9/608 interventions (1.5%) stay
+  under the 500 ms language-ID floor),
   island cap 10 s/16 MiB, intervention rotation 300 s/256 MiB, match 0.55/new 0.45,
   uncertain 0.45–0.55, single-island mint ≥3000 ms or two similar unknown islands
   totaling ≥1000 ms via pending pool (max 8 candidates, match ≥0.45; a full pool
@@ -181,7 +203,12 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   diarizers, then closes the transcript queue and joins that worker. Admission and close
   share one lock and the byte-cap reservation is a CAS, so the 8 MiB target is race-free, queue
   bytes never leak, and no turn can slip in after close returns. After close the worker
-  gets at most `TRANSCRIPT_SHUTDOWN_BUDGET` (30 s) for turns already queued and then drops
+  gets at most `TRANSCRIPT_SHUTDOWN_BUDGET` (30 s, measured rather than guessed: ~0.057 ASR
+  wall-seconds per audio-second on the 608-intervention reference session — measured idle and
+  in isolation, so a lower bound, and the p95 figure is what a slow deployment should budget
+  against — so the largest backlog admission allows (262.1 s of audio in 43 turns under the
+  8 MiB target) drains in ~15 s — re-measure with `examples/transcript_bench` on slower
+  hardware) for turns already queued and then drops
   and counts the rest, so stop never waits on an unbounded ASR backlog (one in-flight turn
   cannot be interrupted); a leaked sender can only delay the poll loop, never hang it. Transcript problems are warnings shown in the TUI, never stop failures, and
   transcription is disabled with a warning when the pinned model, live splitting, or the
@@ -246,7 +273,13 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   `f` refresh sources, `q`/`Esc`/`Ctrl-C` quit.
 - Recording: sources locked; a transcript pane under the track list shows the session's
   transcript snapshot (newest kept in view) plus a red dropped-lines warning, and names the
-  recorder's own reason when transcription is off; each turn renders a local wall-clock
+  recorder's own reason when transcription is off; while audio is queued for the recogniser
+  it also shows a yellow `recogniser backlog: <size> queued` line (native-format audio bytes
+  from `TranscriptQueue::queued_bytes` through `Recorder::transcript_backlog_bytes`, never a
+  second accounting, rendered with `format_bytes` in B/KiB/MiB/GiB, and absent at zero) so
+  the operator can see the backlog that
+  `TRANSCRIPT_SHUTDOWN_BUDGET` has to drain before it drops the newest turns — the drop
+  counter, not this gauge, is the loss indicator; each turn renders a local wall-clock
   header line (session local start + `start_ms`, `HH:MM:SS`, cyan) with the track-qualified
   speaker label (yellow), then the transcript text below it, both wrapped to the pane width so
   long text is never clipped; the pane follows the newest turns until `↑`/`↓` or

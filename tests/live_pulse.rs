@@ -1,4 +1,5 @@
 use chrono::Local;
+use d_notetaker::diarization::SplitReason;
 use d_notetaker::native_log::NATIVE_LOG_FILE;
 use d_notetaker::pulse::{
   DeviceKind, Pulse, SampleFormat, SampleSpec, VIRTUAL_SINK_NAME, VirtualSink,
@@ -13,6 +14,18 @@ use std::fs;
 use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
+
+/// Stable token for the live gate so it can assert which line-ends the real chain produced.
+fn reason_token(reason: Option<SplitReason>) -> &'static str {
+  match reason {
+    Some(SplitReason::SpeakerChange) => "speaker_change",
+    Some(SplitReason::Pause) => "pause",
+    Some(SplitReason::Rotation) => "rotation",
+    Some(SplitReason::SegmentClose) => "segment_close",
+    Some(SplitReason::SessionEnd) => "session_end",
+    Some(SplitReason::Unknown) | None => "unknown",
+  }
+}
 
 struct ModuleGuard {
   pulse: Pulse,
@@ -320,8 +333,21 @@ fn live_virtual_sink_and_tone_capture() {
       speech_status.success(),
       "paplay speech failed with {speech_status}"
     );
-    // Past the 700 ms silence gate so the turn is finalized and published before stop.
+    // Past the 700 ms silence gate so the first turn is finalized and published before stop.
     sleep(Duration::from_millis(1_200));
+    // A second utterance, stopped mid-segment on purpose: 100 ms of trailing silence is
+    // well below the 700 ms silence window, so the gate has not closed this segment when
+    // Recorder::stop runs and its final flush must be what ends the open turn.
+    let second_status = Command::new("paplay")
+      .arg(format!("--device={test_sink_name}"))
+      .arg(&speech_fixture)
+      .status()
+      .expect("run paplay speech a second time");
+    assert!(
+      second_status.success(),
+      "paplay speech failed: {second_status}"
+    );
+    sleep(Duration::from_millis(100));
     speech.stop().expect("stop transcript session cleanly");
 
     // The pinned GGUF load chatter (backend choice, mmap, weight promotion) belongs in the
@@ -356,8 +382,8 @@ fn live_virtual_sink_and_tone_capture() {
     let speech_track = &speech.manifest().snapshot().tracks[0];
     assert_eq!(
       speech_track.chunks.len(),
-      1,
-      "speech should produce exactly one chunk"
+      2,
+      "the gate opens one chunk per speech segment, so two utterances mean two chunks"
     );
     assert!(
       !speech_track.interventions.is_empty(),
@@ -409,6 +435,84 @@ fn live_virtual_sink_and_tone_capture() {
       raw.lines().count(),
       transcript.len(),
       "transcript.jsonl must hold one JSON object per line"
+    );
+
+    // The provenance contract has to hold on a line the real chain wrote, not only in the
+    // offline fixtures: every line a current build produces carries all four fields.
+    assert_eq!(
+      line.turn_seq,
+      Some(1),
+      "the first published turn must carry its track-local sequence: {line:?}"
+    );
+    assert!(
+      line.segment_seq.is_some_and(|seq| seq >= 1),
+      "segment_seq must be a real segment index: {line:?}"
+    );
+    assert_eq!(
+      line.gap_before_ms,
+      Some(0),
+      "the first finalized turn of a track gaps from nothing: {line:?}"
+    );
+    assert_eq!(
+      line.split_reason,
+      Some(SplitReason::SegmentClose),
+      "the utterance that finished before stop closes as segment_close: {line:?}"
+    );
+
+    // The stop path, end to end: the utterance still open when Recorder::stop ran must have
+    // been published by the track worker's final flush as `session_end`. Proven here on a
+    // real Pulse session, not only in the worker-level unit test, because this is the edge
+    // where the last turn is most easily lost or double-published.
+    let stop_line = transcript
+      .iter()
+      .find(|entry| entry.split_reason == Some(SplitReason::SessionEnd))
+      .unwrap_or_else(|| panic!("a turn open at stop must publish as session_end: {transcript:?}"));
+    assert_eq!(
+      transcript.len(),
+      2,
+      "one segment close plus one stop-closed turn: {transcript:?}"
+    );
+    assert_eq!(
+      stop_line.turn_seq,
+      transcript.iter().filter_map(|entry| entry.turn_seq).max(),
+      "the stop-closed turn is the newest on its track: {stop_line:?}"
+    );
+    assert_eq!(
+      stop_line.segment_seq,
+      Some(2),
+      "the second utterance is a second segment: {stop_line:?}"
+    );
+    // The documented semantics, proven on real audio: `gap_before_ms` is the post-pad gap to
+    // the previous finalized turn on this track, so the silence between two VAD segments *is*
+    // carried into the next turn (only contiguous frames give 0).
+    let previous_end = line.start_ms + line.duration_ms;
+    assert!(
+      stop_line.start_ms > previous_end,
+      "the second utterance starts after the first turn ends: {line:?} {stop_line:?}"
+    );
+    assert_eq!(
+      stop_line.gap_before_ms,
+      Some(stop_line.start_ms - previous_end),
+      "gap_before_ms must equal the real inter-segment gap: {stop_line:?}"
+    );
+    assert!(
+      !stop_line.text.trim().is_empty(),
+      "the stop-closed turn still recognized: {stop_line:?}"
+    );
+    println!(
+      "transcript_phase_lines={} line_ends={},{} turn_seq={:?} segment_seq={:?} gap_before_ms={:?} split_reason={:?} stop_line={{turn_seq={:?} segment_seq={:?} gap_before_ms={:?} split_reason={:?} chars={}}}",
+      transcript.len(),
+      reason_token(line.split_reason),
+      reason_token(stop_line.split_reason),
+      line.turn_seq,
+      line.segment_seq,
+      line.gap_before_ms,
+      line.split_reason,
+      stop_line.turn_seq,
+      stop_line.segment_seq,
+      stop_line.gap_before_ms,
+      stop_line.split_reason,
+      stop_line.text.trim().chars().count()
     );
     drop(speech);
   }

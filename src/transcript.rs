@@ -23,7 +23,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::diarization::{FinalizedTurn, TurnSink};
+use crate::diarization::{FinalizedTurn, SplitReason, TurnSink};
 use crate::transcribe::{
   ModelOverrides, PARAKEET_ULTRA, ParakeetTranscriber, Transcriber, hf_cache_roots, read_wav,
   resolve_model_with_roots, to_16k_mono_f32,
@@ -41,6 +41,18 @@ pub const TRANSCRIPT_QUEUE_MESSAGES: usize = 256;
 /// recorder closed the queue. Beyond it the remaining turns are dropped and counted, so
 /// pressing stop never waits on an unbounded amount of ASR work (audio is already
 /// complete and synced by then). One in-flight turn cannot be interrupted.
+///
+/// Kept at 30 s on measurement rather than guess: `examples/transcript_bench` over 48
+/// stratified turns of the real 608-intervention session
+/// `notes/simulation-live/2026-12-31_15-37-28` measures ~0.057 ASR wall-seconds per
+/// audio-second on this production path (p50 ~0.06, p95 ~0.11), measured with the machine
+/// otherwise idle and the ASR call alone, so it is a lower bound: a real stop also faces
+/// diarizer/ONNX work and chunk `sync_data` contention, and run-to-run drift here is under
+/// half a thousandth of RTF. So the largest backlog admission allows (the 8 MiB target:
+/// 262.1 s of audio in 43 turns on that session) drains in ~15 s and the whole 478 s sample
+/// drains in ~27 s with nothing dropped. The margin is machine-dependent — at the measured
+/// p95 that sample needs ~55 s, and the worst-case backlog ~30 s — so re-measure on the
+/// slowest deployment target before changing this.
 pub const TRANSCRIPT_SHUTDOWN_BUDGET: Duration = Duration::from_secs(30);
 /// Entries returned by a live snapshot: the TUI pane needs a screenful, and capping the
 /// clone bounds how long the state mutex is held against the diarizer's drop accounting.
@@ -78,6 +90,24 @@ pub struct TranscriptEntry {
   /// field is absent when language ID did not run.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub in_scope_prob: Option<f32>,
+  /// Sequence of the intervention WAV this line was cut from, per track (matches the
+  /// `NNNNNN_` prefix of `file`). `None` only in files written before this field existed.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub turn_seq: Option<u64>,
+  /// VAD segment this turn belongs to, per track, counting from 1. A jump means segments
+  /// that produced no recognizable line, not a missing line.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub segment_seq: Option<u64>,
+  /// Post-pad gap in ms between this line's start and the end of the previous finalized
+  /// turn on the same track: 0 for the first turn and for contiguous files (including
+  /// rotation). The reference is the previous finalized turn, not the previous transcript
+  /// line, because a turn with empty recognition or a queue drop writes no line.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub gap_before_ms: Option<u64>,
+  /// Why this line ended: `speaker_change`, `pause` (only reachable with a non-default
+  /// `merge_gap_ms`), `rotation`, `segment_close` or `session_end`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub split_reason: Option<SplitReason>,
   pub text: String,
 }
 
@@ -757,6 +787,10 @@ fn process_turn(
     lang: recognized.language,
     lang_prob: recognized.language_probability,
     in_scope_prob: recognized.in_scope_probability,
+    turn_seq: Some(turn.turn_seq),
+    segment_seq: Some(turn.segment_seq),
+    gap_before_ms: Some(turn.gap_before_ms),
+    split_reason: Some(turn.split_reason),
     text: text.to_string(),
   };
   match writer.append(&entry) {
@@ -808,10 +842,15 @@ fn availability_reason_in(
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::pulse::{SampleFormat, SampleSpec};
+  use crate::diarization::{DiarizationConfig, LiveSplitter, SpeakerEmbedder};
+  use crate::pulse::{Device, DeviceKind, SampleFormat, SampleSpec};
+  use crate::recorder::TrackShared;
+  use crate::session::ManifestStore;
   use crate::transcribe::Transcribed;
+  use crate::vad::{GateFrame, VadConfig};
   use crate::wav::WavChunkWriter;
   use anyhow::bail;
+  use chrono::{Local, TimeZone};
   use std::sync::Mutex;
   use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -841,8 +880,76 @@ mod tests {
       lang: Some("en".to_string()),
       lang_prob: Some(0.9),
       in_scope_prob: Some(0.95),
+      turn_seq: None,
+      segment_seq: None,
+      gap_before_ms: None,
+      split_reason: None,
       text: text.to_string(),
     }
+  }
+
+  /// A `transcript.jsonl` written before the provenance fields existed must still read,
+  /// with the four fields `None`, and must serialize without them; a line written by the
+  /// current producer carries all four.
+  #[test]
+  fn entry_provenance_legacy_lines_read_none_and_current_lines_carry_all_four() {
+    let dir = temp_dir("entry-provenance");
+    let path = transcript_path(&dir);
+    let legacy = concat!(
+      "{\"track_id\":\"01-mic\",",
+      "\"file\":\"01-mic/interventions/000001_S1_000000000ms.wav\",",
+      "\"speaker\":\"S1\",\"start_ms\":0,\"duration_ms\":1000,",
+      "\"lang\":\"en\",\"lang_prob\":0.9,\"text\":\"older session line\"}"
+    );
+    fs::write(&path, format!("{legacy}\n")).expect("write legacy line");
+    let legacy_entries = read_transcript(&path).expect("legacy transcript must read");
+    assert_eq!(legacy_entries.len(), 1);
+    let old = &legacy_entries[0];
+    assert_eq!(old.text, "older session line");
+    assert_eq!(old.turn_seq, None, "a pre-plan line has no turn sequence");
+    assert_eq!(old.segment_seq, None);
+    assert_eq!(old.gap_before_ms, None);
+    assert_eq!(old.split_reason, None);
+
+    let mut current = entry("01-mic", 12_000, "current line");
+    current.turn_seq = Some(7);
+    current.segment_seq = Some(3);
+    current.gap_before_ms = Some(120);
+    current.split_reason = Some(SplitReason::SessionEnd);
+    let json = serde_json::to_string(&current).expect("serialize current entry");
+    assert!(json.contains("\"turn_seq\":7"), "{json}");
+    assert!(json.contains("\"segment_seq\":3"), "{json}");
+    assert!(json.contains("\"gap_before_ms\":120"), "{json}");
+    assert!(json.contains("\"split_reason\":\"session_end\""), "{json}");
+
+    let bare_json =
+      serde_json::to_string(&entry("01-mic", 0, "shaped like a legacy line")).expect("serialize");
+    assert!(
+      !bare_json.contains("turn_seq") && !bare_json.contains("split_reason"),
+      "absent provenance is omitted, not written as null: {bare_json}"
+    );
+
+    {
+      use std::io::Write as _;
+      let mut handle = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("open transcript for append");
+      handle
+        .write_all(format!("{json}\n").as_bytes())
+        .expect("append current line");
+    }
+    let entries = read_transcript(&path).expect("mixed transcript must read");
+    assert_eq!(entries.len(), 2, "old and new lines coexist in one file");
+    assert_eq!(entries[1].turn_seq, Some(7));
+    assert_eq!(entries[1].segment_seq, Some(3));
+    assert_eq!(entries[1].gap_before_ms, Some(120));
+    assert_eq!(entries[1].split_reason, Some(SplitReason::SessionEnd));
+    assert_eq!(
+      entries[0].split_reason, None,
+      "the older line stays untouched"
+    );
+    fs::remove_dir_all(dir).expect("clean temp dir");
   }
 
   /// Writes an intervention-shaped WAV and returns the metadata a turn would carry.
@@ -873,6 +980,10 @@ mod tests {
       matched_id: Some("spk_0001".to_string()),
       matched_name: Some("Ada Q".to_string()),
       matched_score: Some(0.91),
+      turn_seq: 1,
+      segment_seq: 1,
+      gap_before_ms: 0,
+      split_reason: SplitReason::SegmentClose,
     }
   }
 
@@ -1118,6 +1229,10 @@ mod tests {
       matched_id: None,
       matched_name: None,
       matched_score: None,
+      turn_seq: 1,
+      segment_seq: 1,
+      gap_before_ms: 0,
+      split_reason: SplitReason::SegmentClose,
     };
     let mut handles = Vec::new();
     for _ in 0..8 {
@@ -1266,6 +1381,10 @@ mod tests {
       matched_id: None,
       matched_name: None,
       matched_score: None,
+      turn_seq: 1,
+      segment_seq: 1,
+      gap_before_ms: 0,
+      split_reason: SplitReason::SegmentClose,
     };
     queue.publish(&turn); // empty queue: admitted even though it is half the target
     turn.start_ms = 1;
@@ -1304,6 +1423,10 @@ mod tests {
       matched_id: None,
       matched_name: None,
       matched_score: None,
+      turn_seq: 1,
+      segment_seq: 1,
+      gap_before_ms: 0,
+      split_reason: SplitReason::SegmentClose,
     };
     queue.publish(&turn);
     queue.publish(&turn);
@@ -1333,6 +1456,10 @@ mod tests {
       matched_id: None,
       matched_name: None,
       matched_score: None,
+      turn_seq: 1,
+      segment_seq: 1,
+      gap_before_ms: 0,
+      split_reason: SplitReason::SegmentClose,
     };
     queue.publish(&turn);
     assert_eq!(queue.queued_bytes(), 1024);
@@ -1503,5 +1630,234 @@ mod tests {
         .unwrap_or_default()
         .contains("ASR input cap")
     );
+  }
+
+  fn diar_frame(index: u64, is_speech: bool) -> GateFrame {
+    GateFrame {
+      index,
+      data: vec![0u8; 640],
+      is_speech,
+    }
+  }
+
+  /// Scripted, mutually orthogonal voices so the splitter mints one cluster per island.
+  struct ScriptedEmbedder {
+    vectors: Mutex<Vec<Vec<f32>>>,
+  }
+
+  impl SpeakerEmbedder for ScriptedEmbedder {
+    fn dim(&self) -> usize {
+      4
+    }
+    fn embed(&self, _samples_16k: &[f32]) -> Result<Vec<f32>> {
+      let mut vectors = self.vectors.lock().unwrap();
+      if vectors.is_empty() {
+        bail!("no more scripted embeddings");
+      }
+      Ok(vectors.remove(0))
+    }
+  }
+
+  fn manifest_for(root: &Path) -> (Arc<ManifestStore>, String) {
+    let device = Device {
+      name: "mic".to_string(),
+      description: "Mic".to_string(),
+      kind: DeviceKind::Input,
+      sample_spec: Some(SampleSpec {
+        format: SampleFormat::S16Le,
+        channels: 1,
+        rate: 16_000,
+      }),
+      raw_sample_spec: "s16le 1ch 16000Hz".to_string(),
+      is_virtual_sink: false,
+    };
+    let started = Local
+      .with_ymd_and_hms(2027, 1, 1, 12, 0, 0)
+      .single()
+      .unwrap();
+    let store = ManifestStore::create(
+      root,
+      std::slice::from_ref(&device),
+      started,
+      &VadConfig::default(),
+    )
+    .expect("create manifest");
+    let track_id = store.snapshot().tracks[0].id.clone();
+    (Arc::new(store), track_id)
+  }
+
+  /// Composition gate for the whole fan-out: one VAD segment with four voices becomes
+  /// four intervention files, four published turns and four `transcript.jsonl` lines,
+  /// with the diarizer's provenance intact on every line. No microphone and no model:
+  /// the splitter is fed frames and the recogniser is scripted.
+  #[test]
+  fn fan_out_one_segment_four_speakers_writes_four_transcript_lines() {
+    let root = temp_dir("fan-out-transcript");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TranscriptShared::new());
+    let worker = TranscriptWorker::start_with(
+      shared.clone(),
+      manifest.dir(),
+      vec![track_id.clone()],
+      || {
+        Ok(Box::new(ScriptedTranscriber::new(&[
+          "first", "second", "third", "fourth",
+        ])) as Box<dyn Transcriber>)
+      },
+    );
+    let queue = worker.queue().expect("queue of a live worker");
+    let mut splitter = LiveSplitter::new(
+      SampleSpec {
+        format: SampleFormat::S16Le,
+        channels: 1,
+        rate: 16_000,
+      },
+      20,
+      Arc::new(ScriptedEmbedder {
+        vectors: Mutex::new(vec![
+          vec![1.0, 0.0, 0.0, 0.0],
+          vec![0.0, 1.0, 0.0, 0.0],
+          vec![0.0, 0.0, 1.0, 0.0],
+          vec![0.0, 0.0, 0.0, 1.0],
+        ]),
+      }),
+      manifest.clone(),
+      0,
+      track_id.clone(),
+      Arc::new(TrackShared::new()),
+      DiarizationConfig {
+        min_new_speaker_ms: 300,
+        min_new_speaker_islands: 1,
+        single_island_mint_ms: 0,
+        ..DiarizationConfig::default()
+      },
+    )
+    .with_turn_sink(Arc::new(queue) as Arc<dyn TurnSink>);
+    let mut index = 0u64;
+    for run in 0..4u64 {
+      if run > 0 {
+        for _ in 0..10 {
+          splitter.push_frame(diar_frame(index, false)).unwrap();
+          index += 1;
+        }
+      }
+      for _ in 0..20 {
+        splitter.push_frame(diar_frame(index, true)).unwrap();
+        index += 1;
+      }
+    }
+    splitter.end_segment().expect("close the segment");
+
+    let summary = worker.shutdown();
+    assert_eq!(summary.written, 4, "{summary:?}");
+    assert_eq!(summary.dropped, 0);
+
+    let entries = read_transcript(&transcript_path(manifest.dir())).expect("read transcript");
+    assert_eq!(entries.len(), 4, "one line per turn: {entries:?}");
+    assert_eq!(
+      entries
+        .iter()
+        .map(|entry| entry.text.as_str())
+        .collect::<Vec<_>>(),
+      vec!["first", "second", "third", "fourth"]
+    );
+    assert!(
+      entries.iter().all(|entry| entry.track_id == track_id),
+      "{entries:?}"
+    );
+    assert_eq!(
+      entries
+        .iter()
+        .map(|entry| entry.turn_seq)
+        .collect::<Vec<_>>(),
+      vec![Some(1), Some(2), Some(3), Some(4)],
+      "every line written now carries its intervention sequence"
+    );
+    assert_eq!(
+      entries
+        .iter()
+        .map(|entry| entry.segment_seq)
+        .collect::<Vec<_>>(),
+      vec![Some(1); 4],
+      "all four lines belong to the same VAD segment"
+    );
+    assert_eq!(
+      entries
+        .iter()
+        .map(|entry| entry.gap_before_ms)
+        .collect::<Vec<_>>(),
+      vec![Some(0), Some(120), Some(120), Some(120)]
+    );
+    assert_eq!(
+      entries
+        .iter()
+        .map(|entry| entry.split_reason)
+        .collect::<Vec<_>>(),
+      vec![
+        Some(SplitReason::SpeakerChange),
+        Some(SplitReason::SpeakerChange),
+        Some(SplitReason::SpeakerChange),
+        Some(SplitReason::SegmentClose)
+      ]
+    );
+    let interventions = &manifest.snapshot().tracks[0].interventions;
+    assert_eq!(interventions.len(), 4);
+    for (position, entry) in entries.iter().enumerate() {
+      assert_eq!(entry.file, interventions[position].file);
+      assert!(
+        entry.file.contains(&format!("{:06}_", position + 1)),
+        "line {position} names its own WAV: {}",
+        entry.file
+      );
+    }
+    let starts: Vec<u64> = entries.iter().map(|entry| entry.start_ms).collect();
+    assert!(
+      starts.windows(2).all(|pair| pair[0] < pair[1]),
+      "distinct starts: {starts:?}"
+    );
+    fs::remove_dir_all(root).expect("clean temp dir");
+  }
+
+  /// The backlog the recording screen shows is the queue's own byte accounting read
+  /// through the worker handle: publishing raises it and the worker catching up drains it.
+  /// No second accounting exists anywhere.
+  #[test]
+  fn backlog_is_readable_through_the_worker_handle() {
+    let dir = temp_dir("backlog");
+    let shared = Arc::new(TranscriptShared::new());
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let worker = TranscriptWorker::start_with(
+      shared.clone(),
+      &dir,
+      vec!["01-mic".to_string()],
+      move || {
+        // Keep the worker parked before its loop so queued turns stay visible.
+        let _ = release_rx.recv();
+        Ok(Box::new(ScriptedTranscriber::new(&["first", "second"])) as Box<dyn Transcriber>)
+      },
+    );
+    let queue = worker.queue().expect("queue of a live worker");
+    let turn = intervention_turn(&dir, "000001_S1_000000000ms.wav", 16_000, 40);
+    queue.publish(&turn);
+    queue.publish(&turn);
+    assert_eq!(
+      queue.queued_bytes(),
+      turn.data_bytes * 2,
+      "the gauge counts queued audio bytes"
+    );
+    assert_eq!(
+      worker.queue().expect("second handle").queued_bytes(),
+      queue.queued_bytes(),
+      "every handle reads the same accounting"
+    );
+    release_tx.send(()).expect("release the worker");
+    let summary = worker.shutdown();
+    assert_eq!(summary.written, 2, "{summary:?}");
+    assert_eq!(
+      queue.queued_bytes(),
+      0,
+      "the gauge drains as the worker catches up"
+    );
+    fs::remove_dir_all(dir).expect("clean temp dir");
   }
 }

@@ -129,7 +129,11 @@ and whether live splitting is on:
 
 While recording, a transcript pane under the track list shows the recognized turns of
 this session as they land (newest at the bottom, with a red warning line if any turn was
-dropped, and the recorder's own reason when transcription is off). Each turn uses two
+dropped, and the recorder's own reason when transcription is off). While the recogniser is
+behind, a yellow `recogniser backlog: <size> queued` line (rendered in B/KiB/MiB/GiB) shows
+how much captured audio is still waiting to be transcribed — that is the backlog the
+30-second stop budget has to drain before it starts dropping the newest turns; the
+dropped-turn counter stays the loss record. Each turn uses two
 parts: a header line with the local wall-clock time in cyan and track-qualified speaker
 label in yellow (`14:05:09 01·S2`, or `01·Ada Q` when a name from the speaker store
 matched), followed by the recognized transcript text. Text wraps to the pane width (long
@@ -188,7 +192,15 @@ notes/
   turn, and holds one JSON object per line: `track_id`, `file` (the intervention WAV),
   `speaker` (`S1..Sn`/`U`), `speaker_id`/`speaker_name`/`speaker_score` (only when the
   speaker store matched), `start_ms`, `duration_ms`, `lang`, `lang_prob`, optional
-  `in_scope_prob` (mass on `en`+`es`), `text`. Each
+  `in_scope_prob` (mass on `en`+`es`), and the provenance of the cut:
+  `turn_seq` (the intervention sequence that names the WAV), `segment_seq` (the VAD segment
+  on that track, counting from 1 — a jump counts segments that produced no line),
+  `gap_before_ms` (post-pad gap to the previous finalized turn on the same track, 0 for the
+  first turn and for contiguous files, and not necessarily to the previous line because a
+  turn with empty recognition or a queue drop writes none) and `split_reason` (why the line
+  ended: `speaker_change`, `pause` (only with a non-default `merge_gap_ms`), `rotation`,
+  `segment_close`, `session_end`). Those four are absent in transcripts written before they
+  existed and are always present in new lines. Then `text`. Each
   line is written in one buffer and `sync_all`ed as it is appended (and again on stop), so a
   crash costs at most the line being written, even against power loss; a truncated final
   line is skipped when reading, and a failed append is rolled back so the file can never
@@ -250,7 +262,11 @@ notes/
   frames depending on native frame size); raw chunks are written first and never wait
   for ONNX inference (brief manifest mutex/sync contention with diarizer metadata writes
   is still possible). Speech islands (split at ≥200 ms pauses, minimum turn 300 ms,
-  same-speaker gaps ≤1 s merged within a VAD segment, 40 ms padding, 10 s / 16 MiB island
+  same-speaker gaps ≤1 s merged within a VAD segment, 40 ms padding (kept by the committed
+  40-vs-160 ms sweep in `tools/diarization/pad_sweep.py`, which is a regression guardrail and
+  not an ASR-quality proof: boundary F1 0.5295 vs 0.5227, DER 0.0323 vs 0.0299, under-500 ms
+  clip share 0.0131 vs 0.0037 for 40 vs 160 ms; on real meeting audio 9 of 608 interventions —
+  1.5% — stay under the 500 ms language-ID floor), 10 s / 16 MiB island
   block cap) are embedded with in-process TitaNet-small via `sherpa-onnx` and assigned
   anonymous per-track speaker labels `S1..Sn` (cosine match ≥0.55, new <0.45, uncertain
   0.45–0.55; `U` with no confidence when embedding fails, the 64-speaker cap is hit,
@@ -282,7 +298,12 @@ notes/
   lines with a visible counter and warning (never audio), a missing model or store
   disables only transcription/names, and a session with no recognizable speech writes no
   transcript file. Pressing stop gives the worker up to 30 s for the turns already queued
-  and then drops and counts the rest, so the UI never waits on an unbounded ASR backlog
+  (30 s is measured, not guessed: ~0.057 ASR wall-seconds per audio-second on the reference
+  session, measured idle and in isolation so it is a lower bound — budget a slow machine at
+  the measured p95 — so the largest backlog admission allows, 262.1 s of real meeting audio
+  in 43 turns under the 8 MiB target, drains in about 15 s, and `examples/transcript_bench`
+  re-measures it anywhere) and then drops and counts the rest, so the UI never waits on an
+  unbounded ASR backlog
   (raw audio is complete and synced before that point). Transcription is off whenever live splitting is off, because turns
   come from the diarizer. Names come from the read-only STT-TTS store: the diarizer thread
   compares a cluster's last ≤4 prototypes against the enrolled prototypes and labels a
@@ -320,7 +341,11 @@ non-empty text that recognizes the known English fixture (`contains("meeting")`)
 language ID says `en` with an `en`+`es` in-scope mass above 0.5, a clip under the
 language-ID 500 ms floor yields a language only through `pad_centered` (and is rejected
 unpadded), and the TitaNet embedding of the same audio drifts by less than
-`1e-3` before and after the ASR model loads. Exact fixture text and language (plus
+`1e-3` before and after the ASR model loads. It also prints the measured timestamp
+capability of the pinned recogniser (`TIMING_CAPABILITY timestamp_kind=Token
+max_timestamp_kind=Token token_timings=yes` for parakeet-ultra: word/token timing comes
+out of the normal run, so recognising a whole speech segment and labelling its timed spans
+later is technically open). Exact fixture text and language (plus
 in-scope mass and a sub-floor clip through `ParakeetTranscriber`) are asserted by the
 ignored `live_transcribe` gate against the fixture manifest. Run it after
 any dependency change; `transcribe-cpp`, `sherpa-onnx`, `webrtc-vad` and `zip` are all
@@ -349,9 +374,10 @@ playback), plays steady background noise followed by a generated 440 Hz tone wit
 chunk and a finalized live speaker intervention. The ignored `live_diarization` test
 feeds a real WAV chunk through the streaming splitter with the real TitaNet model (e.g.
 chunk 344 produces three speaker interventions). The ignored `live_pulse` run also plays
-the English speech fixture into the isolated sink in a second session and asserts that at
-least one non-empty `transcript.jsonl` line comes out of the full
-VAD → diarizer → intervention → transcript-worker chain. That phase is skipped with a
+the English speech fixture into the isolated sink twice in a second session — stopping 100 ms
+after the second utterance, inside the 700 ms silence window — and asserts that two non-empty
+`transcript.jsonl` lines come out of the full VAD → diarizer → intervention → transcript-worker
+chain, one closed by `segment_close` and one by the stop flush as `session_end`. That phase is skipped with a
 printed reason (never failed) when the pinned ASR GGUF cannot be resolved: the raw chunk and
 finalized-intervention assertions — the audio contract — do not depend on the ASR assets.
 All other tests are offline: synthetic

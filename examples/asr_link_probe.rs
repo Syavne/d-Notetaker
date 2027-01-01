@@ -24,6 +24,7 @@ use d_notetaker::transcribe::{
 use d_notetaker::vad::{SpeechDetector, WebrtcVad};
 use transcribe_cpp::{
   Backend, LangIdOptions, LangIdSessionOptions, Model, ModelOptions, RunOptions, SessionOptions,
+  TimestampKind,
 };
 
 const SPEAKER_MODEL: &str = "models/nemo_en_titanet_small.onnx";
@@ -35,6 +36,17 @@ const MAX_EMBEDDING_DRIFT: f32 = 1e-3;
 
 fn first_arg(args: &mut impl Iterator<Item = String>) -> Option<PathBuf> {
   args.next().map(PathBuf::from)
+}
+
+/// Granularity order, so "the run never reports finer than the model advertises" is a real
+/// check rather than a comment. `Auto` is a request, not a level, and ranks lowest.
+fn timestamp_rank(kind: TimestampKind) -> u8 {
+  match kind {
+    TimestampKind::Segment => 1,
+    TimestampKind::Word => 2,
+    TimestampKind::Token => 3,
+    _ => 0,
+  }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -146,6 +158,57 @@ fn main() -> Result<(), Box<dyn Error>> {
   assert!(
     !text.is_empty(),
     "parakeet-ultra produced no text for clean speech: the ASR stack is broken"
+  );
+
+  // 3b. Timestamp capability of the pinned parakeet-ultra, measured rather than assumed.
+  // This is what decides whether recognition could ever be decoupled from the diarizer's
+  // cuts: word/token timings from one recogniser pass over a whole VAD segment would let
+  // speaker labels be assigned to timed spans afterwards instead of cutting the audio first.
+  let capabilities = model.capabilities()?;
+  let max_timestamp_kind = capabilities.max_timestamp_kind;
+  // The production request is `RunOptions::default()` (`timestamps: Auto`, resolved to the
+  // family maximum), which is what `result` above used. If the model advertises something
+  // coarser than Token, ask for its advertised maximum explicitly so the printed verdict is
+  // the model's real ceiling instead of an `Unsupported` surprise.
+  let timed = if max_timestamp_kind == TimestampKind::Token {
+    result
+  } else {
+    session.run(
+      &pcm,
+      &RunOptions {
+        timestamps: max_timestamp_kind,
+        ..Default::default()
+      },
+    )?
+  };
+  let token_timings = timed.timestamp_kind == TimestampKind::Token && !timed.tokens.is_empty();
+  println!(
+    "timed_run requested={:?} populated={:?} segments={} words={} tokens={}",
+    if max_timestamp_kind == TimestampKind::Token {
+      TimestampKind::Auto
+    } else {
+      max_timestamp_kind
+    },
+    timed.timestamp_kind,
+    timed.segments.len(),
+    timed.words.len(),
+    timed.tokens.len()
+  );
+  println!(
+    "TIMING_CAPABILITY timestamp_kind={:?} max_timestamp_kind={:?} token_timings={}",
+    timed.timestamp_kind,
+    max_timestamp_kind,
+    if token_timings { "yes" } else { "no" }
+  );
+  assert!(
+    timestamp_rank(timed.timestamp_kind) <= timestamp_rank(max_timestamp_kind),
+    "the run reported {:?}, finer than the model advertises ({:?})",
+    timed.timestamp_kind,
+    max_timestamp_kind
+  );
+  assert!(
+    timed.timestamp_kind != TimestampKind::Auto,
+    "the run must report a resolved granularity, not the Auto request"
   );
 
   let lid_model = Model::load_with(&lid_gguf, &opts)?;

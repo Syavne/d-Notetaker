@@ -213,6 +213,35 @@ struct PendingSpeaker {
 pub enum DiarEvent {
   Frame(GateFrame),
   SegmentClosed,
+  /// The track's last forwarded frame: stop flag, stream error, or channel close.
+  /// Distinct from `SegmentClosed`, which the VAD gate emits whenever one speech
+  /// segment ends mid-session.
+  SessionEnd,
+}
+
+/// Why a published intervention line ended. Carried on every `FinalizedTurn` and
+/// mirrored into `transcript.jsonl`, so a turn split by rotation or a segment close is
+/// never mistaken for a real speaker change. Serialized snake_case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitReason {
+  /// A differently labelled speech island opened a new turn.
+  SpeakerChange,
+  /// The same label returned after a gap longer than `merge_gap_ms`. Only reachable with
+  /// a non-default `merge_gap_ms` below the VAD silence window: with the shipped
+  /// defaults (`MERGE_GAP_MS` 1000 ms > `VadConfig::default().silence_ms` 700 ms) the
+  /// gate closes the segment before a gap that large can be forwarded in-segment.
+  Pause,
+  /// Intervention rotation at `MAX_INTERVENTION_MS` / `MAX_INTERVENTION_BYTES`.
+  Rotation,
+  /// The VAD gate closed the speech segment.
+  SegmentClose,
+  /// The track stream ended (stop, stream error, or diarizer channel close).
+  SessionEnd,
+  /// Catch-all so this binary still reads a `split_reason` value written by a newer
+  /// binary. Lossy if re-serialized; transcript lines are append-only and never rewritten.
+  #[serde(other)]
+  Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -230,7 +259,17 @@ struct ActiveTurn {
   uncertain: bool,
   writer: Option<WavChunkWriter>,
   manifest_index: Option<usize>,
+  /// Intervention sequence this turn's WAV filename was built from (per track).
+  turn_seq: u64,
+  /// VAD segment this turn belongs to (per track, starts at 1).
+  segment_seq: u64,
+  /// Post-pad timeline gap to the previous finalized turn on this track (0 for the
+  /// first turn and for contiguous files, including rotation).
+  gap_before_ms: u64,
   start_ms: u64,
+  /// Index one past the last frame written into this turn, so the next turn's
+  /// `gap_before_ms` is exact in frame units and cannot pick up a rounding millisecond.
+  end_frame_index: u64,
   data_bytes: u64,
   /// Manifest-relative intervention path, published with the finalized-turn event.
   file: String,
@@ -264,6 +303,13 @@ pub struct FinalizedTurn {
   pub matched_id: Option<String>,
   pub matched_name: Option<String>,
   pub matched_score: Option<f32>,
+  /// Provenance: which intervention file this is on its track, which VAD segment it
+  /// belongs to, the post-pad gap to the previous finalized turn on the same track, and
+  /// why this line ended. See `SplitReason`.
+  pub turn_seq: u64,
+  pub segment_seq: u64,
+  pub gap_before_ms: u64,
+  pub split_reason: SplitReason,
 }
 
 pub struct LiveSplitter {
@@ -290,6 +336,12 @@ pub struct LiveSplitter {
   gap_before_island: VecDeque<FrameSamples>,
   gap_buffer: VecDeque<FrameSamples>,
   next_turn_number: u64,
+  next_segment_seq: u64,
+  session_ended: bool,
+  /// Frame index one past the last frame of the most recently finalized turn on this
+  /// track (the saved intervention's end boundary), so `gap_before_ms` is post-pad and
+  /// exact in frame units. Survives segment closes.
+  last_finalized_end_frame: Option<u64>,
 }
 
 impl LiveSplitter {
@@ -378,6 +430,9 @@ impl LiveSplitter {
       gap_before_island: VecDeque::new(),
       gap_buffer: VecDeque::new(),
       next_turn_number: 1,
+      next_segment_seq: 1,
+      session_ended: false,
+      last_finalized_end_frame: None,
     }
   }
 
@@ -509,6 +564,23 @@ impl LiveSplitter {
   }
 
   pub fn end_segment(&mut self) -> Result<()> {
+    self.close_segment(SplitReason::SegmentClose)
+  }
+
+  /// Final flush of the whole track stream. Stamps `session_end` on whatever turn is
+  /// still open, so a recording that ends mid-utterance is distinguishable from one the
+  /// VAD gate closed. Idempotent: the diarizer thread reaches it from the `SessionEnd`
+  /// event and again from the channel-close fallback, and a second call with no open
+  /// turn stamps nothing.
+  pub fn end_session(&mut self) -> Result<()> {
+    if self.session_ended {
+      return Ok(());
+    }
+    self.session_ended = true;
+    self.close_segment(SplitReason::SessionEnd)
+  }
+
+  fn close_segment(&mut self, reason: SplitReason) -> Result<()> {
     if !self.island.is_empty() {
       let trailing = std::mem::take(&mut self.trailing_non_speech);
       let island = std::mem::take(&mut self.island);
@@ -526,12 +598,15 @@ impl LiveSplitter {
       .take(pad)
       .map(|entry| entry.frame.clone())
       .collect();
-    self.finalize_current_turn(trailing_pad)?;
+    self.finalize_current_turn(trailing_pad, reason)?;
     self.gap_buffer.clear();
     self.trailing_non_speech.clear();
     self.gap_before_island.clear();
     self.island.clear();
     self.island_speech_frames = 0;
+    // Counted even when the segment produced no turn: a jump in `segment_seq` therefore
+    // means a closed segment, not necessarily a published line.
+    self.next_segment_seq += 1;
     Ok(())
   }
 
@@ -832,6 +907,17 @@ impl LiveSplitter {
     }
 
     let gap: Vec<FrameSamples> = gap_before.into_iter().collect();
+    // Reaching this with the same label means the gap exceeded `merge_gap_ms`, i.e. a
+    // pause rather than a speaker change; either way the open line ends here.
+    let reason = if self
+      .current_turn
+      .as_ref()
+      .is_some_and(|turn| turn.label == label)
+    {
+      SplitReason::Pause
+    } else {
+      SplitReason::SpeakerChange
+    };
     let pad = self.pad_frames();
     let trailing_n = pad.min(gap.len());
     let remaining = gap.len() - trailing_n;
@@ -846,7 +932,7 @@ impl LiveSplitter {
       .map(|entry| entry.frame.clone())
       .collect();
 
-    self.finalize_current_turn(trailing_pad)?;
+    self.finalize_current_turn(trailing_pad, reason)?;
     let mut frames: Vec<GateFrame> = leading_pad
       .into_iter()
       .chain(island.into_iter().map(|entry| entry.frame))
@@ -867,6 +953,14 @@ impl LiveSplitter {
     }
     let first_index = frames[0].index;
     let start_ms = frames_to_ms(first_index, self.frame_samples, self.spec.rate);
+    let gap_before_ms = self.last_finalized_end_frame.map_or(0, |end_frame| {
+      frames_to_ms(
+        first_index.saturating_sub(end_frame),
+        self.frame_samples,
+        self.spec.rate,
+      )
+    });
+    let turn_seq = self.next_turn_number;
     let dry_run = self.manifest.is_none();
     let filename = format!(
       "{:06}_{}_{:09}ms.wav",
@@ -916,7 +1010,11 @@ impl LiveSplitter {
       uncertain,
       writer,
       manifest_index,
+      turn_seq,
+      segment_seq: self.next_segment_seq,
+      gap_before_ms,
       start_ms,
+      end_frame_index: first_index,
       data_bytes: 0,
       file,
       path,
@@ -939,7 +1037,7 @@ impl LiveSplitter {
         let label = old.label.clone();
         let confidence = old.confidence;
         let uncertain = old.uncertain;
-        self.finish_turn_writer(old)?;
+        self.finish_turn_writer(old, SplitReason::Rotation)?;
         let mut first = vec![frames.remove(0)];
         self.start_turn(label, confidence, uncertain, &mut first)?;
         continue;
@@ -959,16 +1057,21 @@ impl LiveSplitter {
       writer.write_pcm(&frame.data)?;
     }
     turn.data_bytes += frame.data.len() as u64;
+    turn.end_frame_index = frame.index.saturating_add(1);
     Ok(())
   }
 
-  fn finish_turn_writer(&mut self, turn: ActiveTurn) -> Result<()> {
+  fn finish_turn_writer(&mut self, turn: ActiveTurn, reason: SplitReason) -> Result<()> {
     let label = turn.label.clone();
     let data_bytes = match turn.writer {
       Some(writer) => writer.finish()?,
       None => turn.data_bytes,
     };
     let duration_ms = bytes_to_ms(data_bytes, &self.spec);
+    // The reference for the next turn's `gap_before_ms`: the saved intervention's end
+    // boundary in frame units, so it is post-pad and contiguous files stay exactly 0
+    // even when the byte-derived duration rounds down by a millisecond.
+    self.last_finalized_end_frame = Some(turn.end_frame_index);
     if let Some(manifest) = &self.manifest
       && let Some(index) = turn.manifest_index
       && let Err(error) =
@@ -1003,6 +1106,10 @@ impl LiveSplitter {
         matched_id: identity.as_ref().map(|matched| matched.profile_id.clone()),
         matched_name: identity.as_ref().and_then(|matched| matched.name.clone()),
         matched_score: identity.as_ref().map(|matched| matched.score),
+        turn_seq: turn.turn_seq,
+        segment_seq: turn.segment_seq,
+        gap_before_ms: turn.gap_before_ms,
+        split_reason: reason,
       };
       sink.publish(&event);
     }
@@ -1012,7 +1119,11 @@ impl LiveSplitter {
     Ok(())
   }
 
-  fn finalize_current_turn(&mut self, trailing_pad: Vec<GateFrame>) -> Result<()> {
+  fn finalize_current_turn(
+    &mut self,
+    trailing_pad: Vec<GateFrame>,
+    reason: SplitReason,
+  ) -> Result<()> {
     if self.current_turn.is_none() {
       return Ok(());
     }
@@ -1021,7 +1132,7 @@ impl LiveSplitter {
       self.write_turn_frames(&mut frames)?;
     }
     if let Some(turn) = self.current_turn.take() {
-      self.finish_turn_writer(turn)?;
+      self.finish_turn_writer(turn, reason)?;
     }
     Ok(())
   }
@@ -2014,5 +2125,678 @@ mod tests {
     assert!(item.finalized, "the intervention still finalizes normally");
     assert!(item.data_bytes > 0);
     fs::remove_dir_all(root).unwrap();
+  }
+
+  /// Pushes `count` frames with the given amplitude onto `splitter`, continuing the
+  /// caller's frame index.
+  fn push_run(
+    splitter: &mut LiveSplitter,
+    index: &mut u64,
+    count: u64,
+    amplitude: f32,
+    is_speech: bool,
+  ) {
+    for _ in 0..count {
+      splitter
+        .push_frame(frame(*index, amplitude, is_speech))
+        .unwrap();
+      *index += 1;
+    }
+  }
+
+  /// One VAD segment with three different voices: every published turn carries the
+  /// intervention sequence its WAV filename was built from, the shared segment number,
+  /// the post-pad gap to the previous finalized turn on the same track, and why it ended.
+  #[test]
+  fn provenance_fields_on_published_turns() {
+    let root = temp_root("provenance-fields");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let (tx, rx) = std::sync::mpsc::sync_channel(16);
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      Arc::new(BucketEmbedder),
+      manifest.clone(),
+      0,
+      track_id,
+      shared.clone(),
+      test_config(),
+    )
+    .with_turn_sink(channel_sink(tx));
+    // 200 ms silence, then 400 / 400 / 300 ms islands of three different voices, each
+    // followed by 200 ms of silence, then the segment close.
+    let mut index = 0u64;
+    push_run(&mut splitter, &mut index, 10, 0.0, false);
+    push_run(&mut splitter, &mut index, 20, 0.6, true);
+    push_run(&mut splitter, &mut index, 10, 0.0, false);
+    push_run(&mut splitter, &mut index, 20, 0.3, true);
+    push_run(&mut splitter, &mut index, 10, 0.0, false);
+    push_run(&mut splitter, &mut index, 15, 0.1, true);
+    push_run(&mut splitter, &mut index, 10, 0.0, false);
+    splitter.end_segment().unwrap();
+
+    let events: Vec<FinalizedTurn> = rx.try_iter().collect();
+    assert_eq!(events.len(), 3, "expected three turns: {events:?}");
+    assert_eq!(
+      events.iter().map(|turn| turn.turn_seq).collect::<Vec<_>>(),
+      vec![1, 2, 3],
+      "turn_seq is the per-track intervention sequence"
+    );
+    assert!(
+      events.iter().all(|turn| turn.segment_seq == 1),
+      "one VAD segment: {events:?}"
+    );
+    assert_eq!(
+      events
+        .iter()
+        .map(|turn| turn.gap_before_ms)
+        .collect::<Vec<_>>(),
+      vec![0, 120, 120],
+      "the first turn has no predecessor; the others are measured between saved files: \
+       turn 1 spans frames 8..=33 (160 ms start + 480 ms of audio) and turn 2 opens at \
+       frame 38 (760 ms), so the post-pad gap is 120 ms"
+    );
+    assert_eq!(
+      events
+        .iter()
+        .map(|turn| turn.split_reason)
+        .collect::<Vec<_>>(),
+      vec![
+        SplitReason::SpeakerChange,
+        SplitReason::SpeakerChange,
+        SplitReason::SegmentClose
+      ],
+      "two label changes inside the segment, the last line ends with the segment"
+    );
+    for (position, turn) in events.iter().enumerate() {
+      let name = turn
+        .file
+        .rsplit('/')
+        .next()
+        .unwrap_or(&turn.file)
+        .to_string();
+      assert!(
+        name.starts_with(&format!("{:06}_", turn.turn_seq)),
+        "turn_seq must match the WAV sequence: {name}"
+      );
+      assert!(
+        name.contains(&format!("{:09}ms.wav", turn.start_ms)),
+        "the published name carries its own start: {name}"
+      );
+      assert_eq!(
+        turn.duration_ms,
+        bytes_to_ms(turn.data_bytes, &spec()),
+        "turn {position} duration stays byte-derived"
+      );
+    }
+    let snapshot = manifest.snapshot();
+    let interventions = &snapshot.tracks[0].interventions;
+    assert_eq!(interventions.len(), 3);
+    for (position, item) in interventions.iter().enumerate() {
+      assert_eq!(item.file, events[position].file, "manifest and event agree");
+      assert!(item.finalized);
+    }
+    assert!(shared.problem().is_none(), "{:?}", shared.problem());
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  /// A `split_reason` value written by a future binary must not stop this one from
+  /// reading the transcript line it sits on.
+  #[test]
+  fn provenance_fields_split_reason_reads_future_values_as_unknown() {
+    assert_eq!(
+      serde_json::to_string(&SplitReason::SessionEnd).unwrap(),
+      "\"session_end\""
+    );
+    assert_eq!(
+      serde_json::to_string(&SplitReason::SpeakerChange).unwrap(),
+      "\"speaker_change\""
+    );
+    let parsed: SplitReason = serde_json::from_str("\"word_boundary\"").unwrap();
+    assert_eq!(parsed, SplitReason::Unknown);
+  }
+
+  /// Intervention rotation cuts a line without any speaker change: the closed half is
+  /// stamped `rotation`, and the continuation starts exactly where the cut ended.
+  #[test]
+  fn split_reason_sites_rotation_stamps_rotation_not_speaker_change() {
+    let root = temp_root("split-rotation");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let (tx, rx) = std::sync::mpsc::sync_channel(16);
+    let config = DiarizationConfig {
+      max_intervention_ms: 500,
+      ..test_config()
+    };
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      Arc::new(BucketEmbedder),
+      manifest.clone(),
+      0,
+      track_id,
+      shared.clone(),
+      config,
+    )
+    .with_turn_sink(channel_sink(tx));
+    let mut index = 0u64;
+    push_run(&mut splitter, &mut index, 5, 0.0, false);
+    push_run(&mut splitter, &mut index, 30, 0.6, true);
+    push_run(&mut splitter, &mut index, 10, 0.0, false);
+    splitter.end_segment().unwrap();
+
+    let events: Vec<FinalizedTurn> = rx.try_iter().collect();
+    assert_eq!(events.len(), 2, "expected a rotation cut: {events:?}");
+    assert_eq!(
+      events[0].speaker, events[1].speaker,
+      "same voice throughout"
+    );
+    assert_eq!(events[0].split_reason, SplitReason::Rotation);
+    assert_eq!(events[1].split_reason, SplitReason::SegmentClose);
+    assert_eq!(
+      events[1].gap_before_ms, 0,
+      "a rotated continuation is contiguous"
+    );
+    assert_eq!(
+      events[1].start_ms,
+      events[0].start_ms + events[0].duration_ms,
+      "rotation must neither lose nor duplicate timeline"
+    );
+    assert_eq!(
+      events.iter().map(|turn| turn.turn_seq).collect::<Vec<_>>(),
+      vec![1, 2]
+    );
+    assert!(shared.problem().is_none(), "{:?}", shared.problem());
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  /// `pause` needs an in-segment gap longer than `merge_gap_ms`, which the shipped VAD
+  /// silence window (700 ms) never forwards because `MERGE_GAP_MS` is 1000 ms: only a
+  /// non-default `merge_gap_ms` below that window reaches this site, and the same voice
+  /// returning after a pause is not a speaker change.
+  #[test]
+  fn split_reason_sites_pause_needs_a_merge_gap_below_the_vad_window() {
+    let root = temp_root("split-pause");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let (tx, rx) = std::sync::mpsc::sync_channel(16);
+    let config = DiarizationConfig {
+      merge_gap_ms: 250,
+      ..test_config()
+    };
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      Arc::new(BucketEmbedder),
+      manifest.clone(),
+      0,
+      track_id,
+      shared.clone(),
+      config,
+    )
+    .with_turn_sink(channel_sink(tx));
+    let mut index = 0u64;
+    push_run(&mut splitter, &mut index, 5, 0.0, false);
+    push_run(&mut splitter, &mut index, 20, 0.6, true);
+    // 300 ms of silence: past `pause_split_ms` (200 ms) it splits the island, and past
+    // the custom `merge_gap_ms` (250 ms) it can no longer merge.
+    push_run(&mut splitter, &mut index, 15, 0.0, false);
+    push_run(&mut splitter, &mut index, 20, 0.6, true);
+    push_run(&mut splitter, &mut index, 10, 0.0, false);
+    splitter.end_segment().unwrap();
+
+    let events: Vec<FinalizedTurn> = rx.try_iter().collect();
+    assert_eq!(events.len(), 2, "expected one pause cut: {events:?}");
+    assert_eq!(events[0].speaker, events[1].speaker);
+    assert_eq!(
+      events[0].split_reason,
+      SplitReason::Pause,
+      "same label after a gap over merge_gap_ms"
+    );
+    assert_eq!(events[1].split_reason, SplitReason::SegmentClose);
+    assert!(
+      events[1].gap_before_ms > 0,
+      "a pause leaves a real gap between saved files: {events:?}"
+    );
+    assert!(shared.problem().is_none(), "{:?}", shared.problem());
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  /// `segment_seq` counts closed segments, including one that published no turn, so a
+  /// jump in the numbering means a closed segment rather than a published line.
+  #[test]
+  fn provenance_fields_segment_seq_counts_empty_segments() {
+    let root = temp_root("segment-seq");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let (tx, rx) = std::sync::mpsc::sync_channel(16);
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      Arc::new(BucketEmbedder),
+      manifest.clone(),
+      0,
+      track_id,
+      shared.clone(),
+      test_config(),
+    )
+    .with_turn_sink(channel_sink(tx));
+    let mut index = 0u64;
+    push_run(&mut splitter, &mut index, 20, 0.6, true);
+    splitter.end_segment().unwrap();
+    // A segment holding only silence: closed and counted, publishes nothing.
+    splitter.end_segment().unwrap();
+    push_run(&mut splitter, &mut index, 20, 0.3, true);
+    splitter.end_segment().unwrap();
+
+    let events: Vec<FinalizedTurn> = rx.try_iter().collect();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(
+      events
+        .iter()
+        .map(|turn| (turn.segment_seq, turn.turn_seq))
+        .collect::<Vec<_>>(),
+      vec![(1, 1), (3, 2)],
+      "segment 2 published no turn, so its number is skipped"
+    );
+    assert_eq!(events[0].split_reason, SplitReason::SegmentClose);
+    assert_eq!(events[1].split_reason, SplitReason::SegmentClose);
+    assert_eq!(
+      events[1].gap_before_ms, 0,
+      "the two turn frames are contiguous across the closed segments, so the gap stays 0"
+    );
+    assert!(shared.problem().is_none(), "{:?}", shared.problem());
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  /// The fan-out one VAD segment -> N interventions -> N transcript lines has to stay
+  /// whole: four different voices inside a single segment produce four intervention
+  /// files and four published turns, each with provenance that matches the file it names.
+  #[test]
+  fn fan_out_one_segment_four_speakers_publishes_four_turns() {
+    let root = temp_root("fan-out");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let (tx, rx) = std::sync::mpsc::sync_channel(16);
+    let embedder = Arc::new(SequenceEmbedder {
+      vectors: Mutex::new(vec![
+        vec![1.0, 0.0, 0.0, 0.0],
+        vec![0.0, 1.0, 0.0, 0.0],
+        vec![0.0, 0.0, 1.0, 0.0],
+        vec![0.0, 0.0, 0.0, 1.0],
+      ]),
+    });
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      embedder,
+      manifest.clone(),
+      0,
+      track_id,
+      shared.clone(),
+      test_config(),
+    )
+    .with_turn_sink(channel_sink(tx));
+    // Four 400 ms islands of four different voices, 200 ms of silence between them, all
+    // inside one segment that ends without trailing silence.
+    let mut index = 0u64;
+    for run in 0..4 {
+      if run > 0 {
+        push_run(&mut splitter, &mut index, 10, 0.0, false);
+      }
+      push_run(&mut splitter, &mut index, 20, 0.5, true);
+    }
+    splitter.end_segment().unwrap();
+
+    let events: Vec<FinalizedTurn> = rx.try_iter().collect();
+    assert_eq!(events.len(), 4, "four voices -> four turns: {events:?}");
+    assert_eq!(
+      events
+        .iter()
+        .map(|turn| turn.speaker.as_str())
+        .collect::<Vec<_>>(),
+      vec!["S1", "S2", "S3", "S4"]
+    );
+    assert_eq!(
+      events.iter().map(|turn| turn.turn_seq).collect::<Vec<_>>(),
+      vec![1, 2, 3, 4]
+    );
+    assert!(
+      events.iter().all(|turn| turn.segment_seq == 1),
+      "one segment shared by all four: {events:?}"
+    );
+    assert_eq!(
+      events
+        .iter()
+        .map(|turn| turn.split_reason)
+        .collect::<Vec<_>>(),
+      vec![
+        SplitReason::SpeakerChange,
+        SplitReason::SpeakerChange,
+        SplitReason::SpeakerChange,
+        SplitReason::SegmentClose
+      ],
+      "three label changes and the segment close end the lines"
+    );
+    assert_eq!(
+      events.iter().map(|turn| turn.start_ms).collect::<Vec<_>>(),
+      vec![0, 560, 1160, 1760],
+      "each turn starts at its leading pad frame"
+    );
+    assert_eq!(
+      events
+        .iter()
+        .map(|turn| turn.gap_before_ms)
+        .collect::<Vec<_>>(),
+      vec![0, 120, 120, 120],
+      "a 200 ms inter-turn gap keeps 40 ms of pad on each side"
+    );
+    assert!(
+      events
+        .windows(2)
+        .all(|pair| pair[0].start_ms < pair[1].start_ms),
+      "distinct starts: {events:?}"
+    );
+    let snapshot = manifest.snapshot();
+    let interventions = &snapshot.tracks[0].interventions;
+    assert_eq!(interventions.len(), 4, "four files on disk");
+    for (position, item) in interventions.iter().enumerate() {
+      let event = &events[position];
+      assert_eq!(item.file, event.file);
+      assert_eq!(item.speaker, event.speaker);
+      assert!(item.finalized);
+      let name = item.file.rsplit('/').next().unwrap_or_default();
+      assert!(
+        name.starts_with(&format!("{:06}_", event.turn_seq)),
+        "turn_seq must be the WAV sequence: {name}"
+      );
+      assert!(
+        fs::metadata(manifest.dir().join(&item.file)).is_ok(),
+        "missing intervention {}",
+        item.file
+      );
+    }
+    assert_eq!(shared.interventions_opened(), 4);
+    assert_eq!(shared.interventions_finished(), 4);
+    assert!(shared.problem().is_none(), "{:?}", shared.problem());
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  /// A frame whose payload is unique to its index, so saved-intervention frames can be
+  /// traced back to the source frames they were cut from.
+  fn unique_bytes(index: u64) -> Vec<u8> {
+    let amplitude = (((index % 997) as f32) / 997.0) * 0.8 - 0.4;
+    let sample = (amplitude.clamp(-1.0, 1.0) * 32_767.0) as i16;
+    let mut data = Vec::with_capacity(640);
+    for _ in 0..320 {
+      data.extend_from_slice(&sample.to_le_bytes());
+    }
+    data
+  }
+
+  fn unique_frame(index: u64, is_speech: bool) -> GateFrame {
+    GateFrame {
+      index,
+      data: unique_bytes(index),
+      is_speech,
+    }
+  }
+
+  fn push_unique(splitter: &mut LiveSplitter, index: &mut u64, count: u64, is_speech: bool) {
+    for _ in 0..count {
+      splitter
+        .push_frame(unique_frame(*index, is_speech))
+        .unwrap();
+      *index += 1;
+    }
+  }
+
+  /// PCM frames of a written intervention, in order (canonical 44-byte WAV header).
+  fn wav_frames(path: &Path) -> Vec<Vec<u8>> {
+    let bytes = fs::read(path).unwrap();
+    assert_eq!(&bytes[0..4], b"RIFF", "{}", path.display());
+    let frame_bytes = 640usize;
+    let pcm = &bytes[44..];
+    assert_eq!(
+      pcm.len() % frame_bytes,
+      0,
+      "partial frame in {}",
+      path.display()
+    );
+    pcm
+      .chunks(frame_bytes)
+      .map(|chunk| chunk.to_vec())
+      .collect()
+  }
+
+  /// A non-integral frame duration (11025 Hz x 20 ms = 221 samples = 20.045 ms) makes the
+  /// byte-derived duration round down, so `start_ms + duration_ms` can sit 1 ms before the
+  /// next frame's `start_ms`. A rotated continuation is still contiguous and must report
+  /// `gap_before_ms = 0`, not the rounding artifact.
+  #[test]
+  fn provenance_fields_contiguous_gap_stays_zero_at_a_non_integral_frame_rate() {
+    let root = temp_root("gap-rounding");
+    let spec = SampleSpec {
+      format: SampleFormat::S16Le,
+      channels: 1,
+      rate: 11_025,
+    };
+    let device = Device {
+      name: "mic".to_string(),
+      description: "Mic".to_string(),
+      kind: DeviceKind::Input,
+      sample_spec: Some(spec),
+      raw_sample_spec: "s16le 1ch 11025Hz".to_string(),
+      is_virtual_sink: false,
+    };
+    let started = Local
+      .with_ymd_and_hms(2026, 12, 31, 14, 5, 9)
+      .single()
+      .unwrap();
+    let manifest =
+      Arc::new(ManifestStore::create(&root, &[device], started, &VadConfig::default()).unwrap());
+    let track_id = manifest.snapshot().tracks[0].id.clone();
+    let shared = Arc::new(TrackShared::new());
+    let (tx, rx) = std::sync::mpsc::sync_channel(64);
+    let config = DiarizationConfig {
+      max_intervention_ms: 70,
+      ..test_config()
+    };
+    let mut splitter = LiveSplitter::new(
+      spec,
+      20,
+      Arc::new(BucketEmbedder),
+      manifest.clone(),
+      0,
+      track_id,
+      shared.clone(),
+      config,
+    )
+    .with_turn_sink(channel_sink(tx));
+    let frame_bytes = spec.frame_bytes_for_ms(20);
+    let mut index = 0u64;
+    for (count, is_speech) in [(24u64, false), (20u64, true)] {
+      for _ in 0..count {
+        splitter
+          .push_frame(GateFrame {
+            index,
+            data: vec![0x40u8; frame_bytes],
+            is_speech,
+          })
+          .unwrap();
+        index += 1;
+      }
+    }
+    splitter.end_segment().unwrap();
+
+    let events: Vec<FinalizedTurn> = rx.try_iter().collect();
+    assert!(events.len() > 1, "expected a rotation: {events:?}");
+    let first = &events[0];
+    let second = &events[1];
+    assert_eq!(first.start_ms, 440, "{first:?}");
+    assert_eq!(first.duration_ms, 60, "{first:?}");
+    assert_eq!(
+      second.start_ms,
+      first.start_ms + first.duration_ms + 1,
+      "the test must exercise the 1 ms double-floor gap: {second:?}"
+    );
+    assert_eq!(
+      second.gap_before_ms, 0,
+      "a rotated continuation is contiguous in frame units: {second:?}"
+    );
+    assert_eq!(first.split_reason, SplitReason::Rotation);
+    assert!(
+      events.iter().skip(1).all(|turn| turn.gap_before_ms == 0),
+      "every continuation stays contiguous: {events:?}"
+    );
+    assert!(shared.problem().is_none(), "{:?}", shared.problem());
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  /// The inter-turn gap is split between the closing clip and the opening clip; the audio
+  /// in between belongs to neither, and no gap frame may be written into both files.
+  #[test]
+  fn boundary_pad_never_writes_a_gap_frame_into_two_interventions() {
+    let root = temp_root("pad-no-dup");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let embedder = Arc::new(SequenceEmbedder {
+      vectors: Mutex::new(vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]]),
+    });
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      embedder,
+      manifest.clone(),
+      0,
+      track_id,
+      shared.clone(),
+      test_config(),
+    );
+    let pad_frames = PAD_MS / 20;
+    let mut index = 0u64;
+    push_unique(&mut splitter, &mut index, 20, true);
+    // A 400 ms gap: far wider than 2 * PAD_MS, so the middle of it is dropped by design.
+    push_unique(&mut splitter, &mut index, 20, false);
+    push_unique(&mut splitter, &mut index, 20, true);
+    splitter.end_segment().unwrap();
+
+    let interventions = &manifest.snapshot().tracks[0].interventions;
+    assert_eq!(interventions.len(), 2, "{interventions:?}");
+    let first = wav_frames(&manifest.dir().join(&interventions[0].file));
+    let second = wav_frames(&manifest.dir().join(&interventions[1].file));
+    let mut expected_first: Vec<Vec<u8>> = (0..20u64).map(unique_bytes).collect();
+    expected_first.extend((20..20 + pad_frames).map(unique_bytes));
+    let mut expected_second: Vec<Vec<u8>> = (40 - pad_frames..40u64).map(unique_bytes).collect();
+    expected_second.extend((40..60u64).map(unique_bytes));
+    assert_eq!(
+      first, expected_first,
+      "the closing clip keeps exactly its own audio plus the trailing pad"
+    );
+    assert_eq!(
+      second, expected_second,
+      "the opening clip starts at the leading pad, never inside the previous clip"
+    );
+    let duplicates: Vec<&Vec<u8>> = first
+      .iter()
+      .filter(|frame| second.contains(frame))
+      .collect();
+    assert!(
+      duplicates.is_empty(),
+      "a gap frame was written into two interventions"
+    );
+    assert_eq!(
+      interventions[0].duration_ms.unwrap() + interventions[1].duration_ms.unwrap(),
+      (40 + 2 * pad_frames) * 20,
+      "only the two pads of the gap survive"
+    );
+    assert!(shared.problem().is_none(), "{:?}", shared.problem());
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  /// When the gap is shorter than the pad, every gap frame goes to exactly one clip: the
+  /// closing clip absorbs what it can and the opening clip gets the remainder (here none),
+  /// so the two clips together never hold more audio than the timeline contained.
+  #[test]
+  fn boundary_pad_grows_both_clips_by_the_expected_amount() {
+    let root = temp_root("pad-amount");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let embedder = Arc::new(SequenceEmbedder {
+      vectors: Mutex::new(vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]]),
+    });
+    let config = DiarizationConfig {
+      pad_ms: 400,
+      ..test_config()
+    };
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      embedder,
+      manifest.clone(),
+      0,
+      track_id,
+      shared.clone(),
+      config,
+    );
+    let mut index = 0u64;
+    push_unique(&mut splitter, &mut index, 20, true);
+    // A 200 ms gap: the pause window, and shorter than the 400 ms pad.
+    push_unique(&mut splitter, &mut index, 10, false);
+    push_unique(&mut splitter, &mut index, 20, true);
+    splitter.end_segment().unwrap();
+
+    let interventions = &manifest.snapshot().tracks[0].interventions;
+    assert_eq!(interventions.len(), 2, "{interventions:?}");
+    assert_eq!(
+      interventions[0].duration_ms.unwrap(),
+      600,
+      "the closing clip absorbs the whole 200 ms gap"
+    );
+    assert_eq!(
+      interventions[1].duration_ms.unwrap(),
+      400,
+      "nothing is left of the gap for the opening clip"
+    );
+    let first = wav_frames(&manifest.dir().join(&interventions[0].file));
+    let second = wav_frames(&manifest.dir().join(&interventions[1].file));
+    assert_eq!(first.len() + second.len(), 50, "every frame counted once");
+    let duplicates: Vec<&Vec<u8>> = first
+      .iter()
+      .filter(|frame| second.contains(frame))
+      .collect();
+    assert!(
+      duplicates.is_empty(),
+      "the whole-gap pad must not duplicate frames"
+    );
+    let unique: std::collections::HashSet<Vec<u8>> = first.into_iter().chain(second).collect();
+    assert_eq!(
+      unique.len(),
+      50,
+      "no frame may appear twice across the boundary"
+    );
+    assert!(shared.problem().is_none(), "{:?}", shared.problem());
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  /// Tripwire for the pad constant: the shipped value is the one the committed guardrail
+  /// sweep selected. Change it only together with a re-run of the sweep documented in
+  /// `tools/diarization/README.md` section 4 (metrics under `notes/tuning-outputs/`).
+  #[test]
+  fn boundary_pad_matches_the_sweep_guardrail_choice() {
+    assert_eq!(
+      PAD_MS, 40,
+      "the 2027-01-01 pad sweep of 40 and 160 ms kept 40 ms (boundary F1 0.5295 vs 0.5227, \
+       DER 0.0323 vs 0.0299, under-500 ms share 0.0131 vs 0.0037 for 40 vs 160 ms); re-run \
+       python3 tools/diarization/pad_sweep.py --metrics-dir notes/tuning-outputs --pads 40,160 \
+       before changing this"
+    );
+    const {
+      assert!(
+        PAD_MS < MIN_TURN_MS,
+        "padding must stay smaller than the minimum turn"
+      );
+    };
   }
 }

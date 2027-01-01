@@ -57,3 +57,38 @@ binary and config are unchanged. Benchmark labels are
 approximate (derived from STT-TTS utterance timestamps minus transcribe latency) and
 audio channels differ from d-Notetaker native captures, so treat results as relative
 tuning signals and validate changes on native recordings (e.g. chunk 344).
+
+## 4. Sweep the inter-turn pad (`PAD_MS`) against the guardrail rule
+
+`pad_sweep.py` compares two `DIAR_PAD_MS` runs and applies an explicit decision rule, because
+the boundary metric cannot prove that more padding improves recognition: boundary F1 uses a
+fixed 500 ms collar, DER a 250 ms collar, and for any gap of at least `2 * pad` the trailing
+and leading pads are the same size, so the predicted boundary midpoint does not move at all.
+The sweep is a regression guardrail: keep the incumbent pad unless a candidate has a strictly
+higher boundary F1, a DER at most 0.005 absolute worse than the incumbent, and an
+under-500 ms clip share no worse than the incumbent. Ties keep the incumbent (the first pad
+listed).
+
+```sh
+python3 tools/diarization/evaluate.py \
+  --benchmark notes/tuning-benchmark/benchmark.json \
+  --runner target/debug/examples/diarize_bench \
+  --outputs notes/tuning-outputs/pad-sweep-40 \
+  --out notes/tuning-outputs/pad-sweep-40-metrics.json \
+  --collar-ms 250 --env DIAR_PAD_MS=40
+python3 tools/diarization/evaluate.py \
+  --benchmark notes/tuning-benchmark/benchmark.json \
+  --runner target/debug/examples/diarize_bench \
+  --outputs notes/tuning-outputs/pad-sweep-160 \
+  --out notes/tuning-outputs/pad-sweep-160-metrics.json \
+  --collar-ms 250 --env DIAR_PAD_MS=160
+python3 tools/diarization/pad_sweep.py --metrics-dir notes/tuning-outputs --pads 40,160
+```
+
+It reads `<prefix>-<pad>-metrics.json` (the `--out` file, whose recorded `env` pad must match
+its file name) plus `<prefix>-<pad>/*.json` (the `--outputs` per-session turns, which give the
+share of turns shorter than `--clip-floor-ms`, default 500 ms, i.e. the clips below the
+language-ID floor). Missing metrics, a mismatched recorded pad, or an incomplete `--pads` list
+exit non-zero, so a half-run can never be read as a decision. The last line is
+`PAD_SWEEP best_pad_ms=<n> boundary_f1=<f> der=<d> under_500_share=<f>`; that value is what
+`src/diarization.rs`'s `PAD_MS` must equal.

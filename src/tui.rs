@@ -38,6 +38,8 @@ struct RecordingSnapshot {
   transcript: Vec<TranscriptEntry>,
   transcript_dropped: u64,
   transcript_problem: Option<String>,
+  /// Audio bytes queued for the recogniser right now; rendered when non-zero.
+  transcript_backlog_bytes: u64,
   /// Start-time status lines (`Recorder::notes`): live splitting, speaker-store hashes,
   /// and the reason transcription is off. Rendered instead of being dropped on the floor.
   notes: Vec<String>,
@@ -482,6 +484,19 @@ fn transcript_warning(dropped: u64, problem: Option<&str>) -> Option<String> {
     (dropped, None) => Some(format!("{dropped} transcript lines dropped")),
     (dropped, Some(problem)) => Some(format!("{dropped} transcript lines dropped: {problem}")),
   }
+}
+
+/// Queued recogniser audio, as the live pane shows it: absent while the queue is empty,
+/// so a healthy session keeps the line out of the way. Bytes are native-format audio, not
+/// wall-clock seconds; the drop counter stays the authoritative loss indicator.
+fn transcript_backlog_notice(backlog_bytes: u64) -> Option<String> {
+  if backlog_bytes == 0 {
+    return None;
+  }
+  Some(format!(
+    "recogniser backlog: {} queued",
+    format_bytes(backlog_bytes)
+  ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1074,6 +1089,14 @@ impl App {
         Style::default().fg(Color::Red),
       );
     }
+    if let Some(backlog) = transcript_backlog_notice(snapshot.transcript_backlog_bytes) {
+      push_wrapped_styled(
+        &mut status_lines,
+        &backlog,
+        transcript_width,
+        Style::default().fg(Color::Yellow),
+      );
+    }
     if !snapshot.transcript_available {
       // Prefer the recorder's own reason (missing pinned model, live splitting off) over
       // the generic hint so the operator learns what to install.
@@ -1159,6 +1182,7 @@ impl App {
             .unwrap_or_default(),
           transcript_dropped: shared.as_ref().map(|shared| shared.dropped()).unwrap_or(0),
           transcript_problem: shared.as_ref().and_then(|shared| shared.problem()),
+          transcript_backlog_bytes: recorder.transcript_backlog_bytes(),
           notes: recorder.notes().to_vec(),
         })
       }
@@ -1507,6 +1531,10 @@ mod tests {
       lang: Some("en".to_string()),
       lang_prob: Some(0.9),
       in_scope_prob: Some(0.95),
+      turn_seq: Some(1),
+      segment_seq: Some(1),
+      gap_before_ms: Some(0),
+      split_reason: Some(crate::diarization::SplitReason::SpeakerChange),
       text: text.to_string(),
     }
   }
@@ -1892,6 +1920,24 @@ mod tests {
     assert!(app.should_quit);
     assert!(matches!(app.mode, Mode::Picker));
     let _ = std::fs::remove_dir_all(dir);
+  }
+
+  /// The live pane names the queued recogniser audio only while there is any, so the
+  /// operator sees the backlog the stop budget must drain before it drops the newest turns.
+  #[test]
+  fn backlog_notice_shows_queued_audio_and_stays_silent_at_zero() {
+    assert_eq!(
+      transcript_backlog_notice(0),
+      None,
+      "an empty queue adds no line"
+    );
+    assert_eq!(
+      transcript_backlog_notice(3 * 1024 * 1024 + 1024),
+      Some("recogniser backlog: 3.0 MiB queued".to_string()),
+      "the gauge reports native-format queued bytes"
+    );
+    let small = transcript_backlog_notice(1024).unwrap();
+    assert!(small.contains("1.0 KiB"), "{small}");
   }
 
   #[test]
