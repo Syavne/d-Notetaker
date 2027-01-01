@@ -98,18 +98,29 @@ fn env_path(name: &str) -> Option<PathBuf> {
   }
 }
 
-pub(crate) fn hf_cache_roots() -> Vec<PathBuf> {
+fn hf_cache_roots_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
+  let non_empty = |name: &str| get(name).filter(|value| !value.is_empty());
   let mut roots = Vec::new();
-  if let Some(value) = std::env::var_os("HF_HUB_CACHE") {
+  if let Some(value) = non_empty("HF_HUB_CACHE") {
     roots.push(PathBuf::from(value));
   }
-  if let Some(value) = std::env::var_os("HF_HOME") {
+  if let Some(value) = non_empty("HUGGINGFACE_HUB_CACHE") {
+    roots.push(PathBuf::from(value));
+  }
+  if let Some(value) = non_empty("HF_HOME") {
     roots.push(PathBuf::from(value).join("hub"));
   }
-  if let Some(home) = std::env::var_os("HOME") {
+  if let Some(value) = non_empty("XDG_CACHE_HOME") {
+    roots.push(PathBuf::from(value).join("huggingface/hub"));
+  }
+  if let Some(home) = non_empty("HOME") {
     roots.push(PathBuf::from(home).join(".cache/huggingface/hub"));
   }
   roots
+}
+
+pub(crate) fn hf_cache_roots() -> Vec<PathBuf> {
+  hf_cache_roots_from(|name| std::env::var_os(name))
 }
 
 /// Hugging Face cache directory name for a repo: `models--<org>--<repo>`.
@@ -826,6 +837,52 @@ mod tests {
     let no_roots = resolve_model_with_roots(&PARAKEET_ULTRA, None, &dir.join("models"), &[])
       .expect_err("no roots means no model");
     assert!(no_roots.to_string().contains(PARAKEET_ULTRA.filename));
+  }
+
+  #[test]
+  fn hf_cache_roots_follow_huggingface_env_resolution() {
+    use std::ffi::OsString;
+    let env = |vars: &[(&str, &str)]| {
+      let vars: Vec<(String, OsString)> = vars
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), OsString::from(value)))
+        .collect();
+      hf_cache_roots_from(move |name| {
+        vars
+          .iter()
+          .find(|(key, _)| key == name)
+          .map(|(_, value)| value.clone())
+      })
+    };
+    assert_eq!(
+      env(&[
+        ("HF_HUB_CACHE", "/a/hf-hub"),
+        ("HUGGINGFACE_HUB_CACHE", "/b/legacy"),
+        ("HF_HOME", "/c/home"),
+        ("XDG_CACHE_HOME", "/d/xdg"),
+        ("HOME", "/e/home"),
+      ]),
+      vec![
+        PathBuf::from("/a/hf-hub"),
+        PathBuf::from("/b/legacy"),
+        PathBuf::from("/c/home/hub"),
+        PathBuf::from("/d/xdg/huggingface/hub"),
+        PathBuf::from("/e/home/.cache/huggingface/hub"),
+      ]
+    );
+    assert_eq!(
+      env(&[
+        ("HF_HUB_CACHE", ""),
+        ("HUGGINGFACE_HUB_CACHE", ""),
+        ("HF_HOME", ""),
+        ("XDG_CACHE_HOME", "/d/xdg"),
+        ("HOME", "/e/home"),
+      ]),
+      vec![
+        PathBuf::from("/d/xdg/huggingface/hub"),
+        PathBuf::from("/e/home/.cache/huggingface/hub"),
+      ]
+    );
   }
 
   #[test]

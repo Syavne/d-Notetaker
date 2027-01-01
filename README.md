@@ -25,7 +25,8 @@ manifest.
 - ASR models for the live transcript (`transcribe-cpp` 0.6.0, CPU only), resolved in this
   order: `DNOTETAKER_ASR_MODEL` / `DNOTETAKER_LANGID_MODEL`, then `models/<file>`, then the
   local Hugging Face cache (`~/.cache/huggingface/hub/models--handy-computer--…`, also
-  `HF_HUB_CACHE`). Nothing is downloaded at runtime; if the ASR model cannot be resolved
+  `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`, `HF_HOME`, and `XDG_CACHE_HOME/huggingface/hub`).
+  Nothing is downloaded at runtime; if the ASR model cannot be resolved
   the transcript is disabled with a warning and recording is unaffected.
 
   | File | Size | sha256 |
