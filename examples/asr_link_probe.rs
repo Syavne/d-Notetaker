@@ -6,6 +6,12 @@
 // build cannot prove. Optional positional overrides:
 //   <parakeet.gguf> <langid.gguf> <speech.wav>
 // Defaults are the pinned models (env / models/ / Hugging Face cache) and the EN fixture.
+//
+// This gate deliberately leaves the transcribe-cpp log sink at its CLI default (stderr) so
+// the load/run diagnostics stay visible on the console. A recording session installs the
+// `native_log` sink and redirects fd 2 because that same chatter would corrupt the ratatui
+// screen; see `tests/live_native_log.rs` for the gate that asserts both the callback and
+// direct-stderr capture.
 use std::error::Error;
 use std::path::{Path, PathBuf};
 

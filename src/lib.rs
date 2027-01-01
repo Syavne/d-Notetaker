@@ -1,4 +1,5 @@
 pub mod diarization;
+pub mod native_log;
 pub mod pulse;
 pub mod recorder;
 pub mod session;

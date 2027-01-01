@@ -2,6 +2,7 @@ use crate::diarization::{
   DiarEvent, DiarizationConfig, LiveSplitter, SherpaSpeakerEmbedder, SpeakerEmbedder, TurnSink,
   default_model_path,
 };
+use crate::native_log::{self, NATIVE_LOG_FILE, NativeLogGuard, StderrCaptureGuard};
 use crate::pulse::{Device, SampleSpec};
 use crate::session::{ChunkManifest, ManifestStore};
 use crate::speakers::{STORE_JSON, SpeakerStore, store_dir_from_env};
@@ -220,6 +221,8 @@ pub struct Recorder {
   live_split_enabled: bool,
   warning: Option<String>,
   notes: Vec<String>,
+  native_log: Option<NativeLogGuard>,
+  stderr_capture: Option<StderrCaptureGuard>,
   transcript: Option<TranscriptWorker>,
   transcript_shared: Option<Arc<TranscriptShared>>,
   transcript_summary: Option<TranscriptSummary>,
@@ -293,9 +296,28 @@ impl Recorder {
       bail!("manifest track count does not match selected sources");
     }
 
+    let mut notes: Vec<String> = Vec::new();
+    // Native ASR/ggml diagnostics go to this session's file, never to the terminal.
+    // Attach before any model load (including the live-split speaker embedder) so the
+    // first `install()` is still a startup-time operation on library and test paths.
+    let native_log = match native_log::attach(&manifest.dir().join(NATIVE_LOG_FILE)) {
+      Ok(guard) => Some(guard),
+      Err(error) => {
+        notes.push(format!("native log off: {error:#}"));
+        None
+      }
+    };
+    // Keep direct fd 2 writes (transcribe-debug, geometry errors, ggml backtraces) in
+    // this session's log too, with a deterministic drain before the log is detached.
+    let stderr_capture = match native_log::capture_stderr() {
+      Ok(guard) => Some(guard),
+      Err(error) => {
+        notes.push(format!("native stderr capture off: {error:#}"));
+        None
+      }
+    };
     let (embedder, warning) = init_live_embedder(&options);
     let live_split_enabled = embedder.is_some();
-    let mut notes: Vec<String> = Vec::new();
     if let Some(text) = warning.as_ref() {
       notes.push(text.clone());
     }
@@ -475,6 +497,8 @@ impl Recorder {
       live_split_enabled,
       warning,
       notes,
+      native_log,
+      stderr_capture,
       transcript,
       transcript_shared,
       transcript_summary: None,
@@ -575,6 +599,11 @@ impl Recorder {
     if let Some(worker) = self.transcript.take() {
       self.transcript_summary = Some(worker.shutdown());
     }
+    // Restore fd 2 and join its reader while the log is still attached, so the last
+    // raw stderr lines (including shutdown errors) are flushed into this session.
+    self.stderr_capture = None;
+    // Detach the native log last: the ASR drain above still emits diagnostics.
+    self.native_log = None;
     if let Err(error) = self.manifest.flush() {
       first_error.get_or_insert(error);
     }

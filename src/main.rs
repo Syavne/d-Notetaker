@@ -2,6 +2,10 @@ use anyhow::{Context, Result};
 use std::panic;
 
 fn main() -> Result<()> {
+  // First: the native ASR/ggml log sink is a once-at-startup global and its default
+  // is stderr, which would scribble over the alternate screen. Diagnostics land in
+  // each session's `native.log` instead.
+  d_notetaker::native_log::install();
   let signals = d_notetaker::tui::install_shutdown_signals()?;
   let shutdown = signals.flag();
   let mut terminal = match ratatui::try_init() {

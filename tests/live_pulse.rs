@@ -1,4 +1,5 @@
 use chrono::Local;
+use d_notetaker::native_log::NATIVE_LOG_FILE;
 use d_notetaker::pulse::{
   DeviceKind, Pulse, SampleFormat, SampleSpec, VIRTUAL_SINK_NAME, VirtualSink,
 };
@@ -267,6 +268,15 @@ fn live_virtual_sink_and_tone_capture() {
     }
   }
 
+  // Every session attaches the native ASR/ggml log sink to its own `native.log`, even when
+  // no ASR model loads: native chatter must never reach this process's terminal.
+  let native_log = fs::read_to_string(recorder.session_dir().join(NATIVE_LOG_FILE))
+    .expect("session native.log exists from the moment recording starts");
+  assert!(
+    native_log.starts_with("# d-notetaker native diagnostics"),
+    "{native_log}"
+  );
+
   drop(recorder);
 
   // End-to-end transcription gate: real speech played through the isolated sink must
@@ -313,6 +323,29 @@ fn live_virtual_sink_and_tone_capture() {
     // Past the 700 ms silence gate so the turn is finalized and published before stop.
     sleep(Duration::from_millis(1_200));
     speech.stop().expect("stop transcript session cleanly");
+
+    // The pinned GGUF load chatter (backend choice, mmap, weight promotion) belongs in the
+    // session file, never on the terminal the TUI is drawing on.
+    let native_log = fs::read_to_string(speech.session_dir().join(NATIVE_LOG_FILE))
+      .expect("native.log after the transcript session");
+    let chatter: Vec<&str> = native_log
+      .lines()
+      .filter(|line| !line.starts_with('#'))
+      .collect();
+    assert!(
+      chatter
+        .iter()
+        .any(|line| line.contains("parakeet") && line.contains("cpu backend")),
+      "model-load diagnostics missing from native.log:\n{native_log}"
+    );
+    assert!(
+      chatter.iter().all(|line| {
+        let bytes = line.as_bytes();
+        bytes.len() > 24 && bytes[10] == b'T' && bytes[19] == b'.' && bytes[23] == b'Z'
+      }),
+      "every native.log line must carry a UTC millisecond stamp:\n{native_log}"
+    );
+    println!("native_log_lines={}", native_log.lines().count());
 
     assert!(
       speech.transcription_enabled(),

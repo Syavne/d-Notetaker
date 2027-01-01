@@ -24,6 +24,7 @@ cargo run --release
 | Full build | `cargo build` |
 | Live Pulse smoke (ignored by default) | `cargo test --test live_pulse -- --ignored` |
 | Real-model streaming check (ignored) | `DNOTETAKER_DIARIZATION_WAV=... cargo test --test live_diarization -- --ignored` |
+| Native-diagnostic gate (ignored) | `cargo test --test live_native_log -- --ignored --nocapture` |
 | Narrow module gates | `cargo test --lib pulse::`, `session::`, `wav::`, `vad::`, `diarization::`, `recorder::`, `transcribe::`, `speakers::`, `transcript::`, `tui::` |
 
 `transcribe-cpp`, `sherpa-onnx`, `webrtc-vad` and `zip` are pinned with `=` because they
@@ -59,12 +60,15 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
 | `src/transcribe.rs` | Pinned `GgufSpec`s, env/`models/`/HF-cache model resolution, size-always + cached-sha256 verification (stamp under `$XDG_CACHE_HOME/d-notetaker/model-checks`, keyed by path+size+mtime+a head/tail content fingerprint), WAV decode, in-memory 16 kHz mono `f32` conversion (20 min cap), language-ID session, `Transcriber` seam + `ParakeetTranscriber` (`n_threads` = 4 for ASR, 2 for language ID) |
 | `src/speakers.rs` | Read-only STT-TTS store loader (`speakers.json` + `prototypes.npz`: NPY v1/v2 headers, UTF-32 `<U8` ids, version/dim/`confirmed`/declared-count/finite guards, sha256 of both files) and max-cosine matcher (`MATCH_THRESHOLD = 0.75`, non-finite never matches); `store_dir_from_env` (`DNOTETAKER_SPEAKER_STORE`, default `./speakers`) |
 | `src/transcript.rs` | `TranscriptEntry`, append+flush-per-line `transcript.jsonl` writer (`sync_all` on stop), truncated-tail-tolerant reader, byte-bounded queue + supervised `transcript` worker, bounded live snapshot |
+| `src/native_log.rs` | Process-global `transcribe-cpp`/ggml log sink (`transcribe_log_set`) plus fd 2 pipe capture (`capture_stderr`): testable `Bus`, bounded pre-session preview, per-session `native.log`, 4 MiB byte cap |
 | `src/diarization.rs` | `SherpaSpeakerEmbedder` (TitaNet-small ONNX), `SpeakerEmbedder` seam, online per-track speaker clusters, streaming `LiveSplitter` (islands, pauses, padding, intervention rotation), intervention writer |
-| `src/recorder.rs` | `Recorder::start_with_options`/`stop`, one `parec` child + supervised raw worker per source, bounded diarizer channel + supervised diarizer thread, raw-first writes, checked frame allocation, VAD wiring, chunk rotation, track status atomics |
+| `src/recorder.rs` | `Recorder::start_with_options`/`stop`, one `parec` child + supervised raw worker per source, bounded diarizer channel + supervised diarizer thread, raw-first writes, checked frame allocation, VAD wiring, native log/stderr capture lifecycle, chunk rotation, track status atomics |
 | `src/tui.rs` | Picker/recording screens, live-split checkbox under sources, transcript pane, `Mode::Review` review screen, key handling, virtual-sink lifecycle, signal-hook shutdown flag, fake-Pulse state tests |
 | `tests/live_pulse.rs` | Ignored end-to-end Pulse test: virtual sink ensure/teardown, noise/tone playback into isolated sink, WebRTC VAD capture, raw chunk + finalized intervention checks, second session asserting a non-empty `transcript.jsonl` line |
 | `tests/live_transcribe.rs` | Ignored pinned-GGUF ASR check against `tests/fixtures/asr/` (exact EN/ES text and language) |
 | `tests/live_speakers.rs` | Ignored real-store matcher check reporting self/cross score bands and unmatched controls |
+| `tests/live_native_log.rs` | Ignored gate: pinned parakeet/ecapa load and decode diagnostics plus direct fd 2 capture land in `native.log` |
+| `tests/native_log_stderr.rs` | Offline regression: direct fd 2 writes land in `native.log` and original stderr is restored |
 | `examples/asr_link_probe.rs` | Combined sherpa-onnx + `webrtc-vad` + `transcribe-cpp` link gate |
 | `tests/fixtures/asr/` | Pinned synthetic EN/ES speech WAVs + provenance manifest for the ASR gates |
 | `tests/live_diarization.rs` | Ignored real-model streaming check on a WAV chunk (`DNOTETAKER_DIARIZATION_WAV`), e.g. chunk 344 → 3 speakers |
@@ -115,7 +119,10 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   `<NN>-<slug>/interventions/<seq:06>_<speaker>_<start_ms:09>ms.wav`, and the session-level
   `transcript.jsonl` (created on the first recognized turn; one JSON object per line with
   `track_id`, `file`, `speaker`, optional `speaker_id`/`speaker_name`/`speaker_score`,
-  `start_ms`, `duration_ms`, `lang`, `lang_prob`, `text`). Local and UTC
+  `start_ms`, `duration_ms`, `lang`, `lang_prob`, `text`), and the session-level
+  `native.log` (that session's `transcribe-cpp`/ggml diagnostics and captured fd 2 writes,
+  one `UTC-ms stamp level [source] message` physical line per message/fragment; diagnostic
+  only and never read back). Local and UTC
   session start times are stored in `manifest.json`.
 - **Raw chunks are mandatory; live speaker splitting is best effort and asynchronous.**
   Raw workers write raw chunks first and never wait on ONNX inference; manifest updates
@@ -177,6 +184,30 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   is written to the store and no enrollment exists. `Recorder::notes` (live splitting, the
   sha256 of both store files, and every "… off: reason") is rendered as the review screen's
   status line, so a disabled feature always reaches the operator with its reason.
+- **Native ASR/ggml diagnostics never touch the terminal; they go to the session file.**
+  `transcribe-cpp` and ggml route load/run chatter (backend choice, weight mmap/promotion,
+  scheduler buffers, per-decode timings) through one process-global C sink whose default is
+  stderr — that output scribbles over the ratatui screen mid-recording. `main` calls
+  `native_log::install()` as its first statement (the C API is once-at-startup, before any
+  model load or native thread). `Recorder::start_with_options` attaches the sink to
+  `native.log` and then installs `native_log::capture_stderr()` before `init_live_embedder`
+  (so `install` precedes any model load even on library/test paths): fd 2 is redirected
+  through a close-on-exec pipe into the same bus as `raw` / `[stderr]` lines, so dependency
+  paths that bypass the callback (`TRANSCRIBE_DUMP_DIR` debug output, geometry errors, ggml
+  backtraces) are still preserved instead of reaching the terminal. In `stop()`, the stderr
+  guard is dropped before the log guard: restoring fd 2 and joining the reader while the log
+  is still attached flushes the tail into this session, then the log guard detaches after
+  the transcript worker has drained. With the sink installed and no session attached,
+  callback messages go to a bounded in-memory preview (256 lines / 64 KiB, oldest evicted
+  under both limits) replayed once into the next session's file, never to the terminal.
+  Every physical line is `UTC-ms stamp level [source] message` (embedded line breaks split;
+  callback lines use the calling thread name, fd 2 lines use `[stderr]`), capped at 4 MiB per
+  session with a truncation note; the callback catches panics (unwinding into C aborts) and a
+  failed write stops the session's log. Routing is diagnostic only: it never blocks a capture
+  path and never affects recording, and failed log or fd 2 attach adds a `Recorder::notes`
+  warning (`native log off: …` / `native stderr capture off: …`), never a start failure. Do
+  not add `eprintln!`/stdout writes on any capture, diarizer, or transcript path, and never
+  call `install`/`transcribe_log_set` after a model has loaded.
 - **Virtual sink lifecycle:** `VirtualSink::ensure` owns `DNotetakerSink` (null sink)
   plus its monitor-to-default-sink loopback (20 ms latency), reusing an orphaned
   matching null sink and refreshing the loopback. Load a replacement loopback before

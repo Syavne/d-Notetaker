@@ -135,7 +135,8 @@ notes/
     │   ├── 000001_000000000ms.wav
     │   └── interventions/
     │       └── 000001_S1_000000040ms.wav
-    └── transcript.jsonl                      # one JSON object per recognized turn
+    ├── transcript.jsonl                      # one JSON object per recognized turn
+    └── native.log                            # timestamped transcribe-cpp / ggml diagnostics
 ```
 
 - Raw chunk names are `<sequence:06>_<start_ms:09>ms.wav`; intervention names are
@@ -150,6 +151,25 @@ notes/
   crash costs at most the line being written, even against power loss; a truncated final
   line is skipped when reading, and a failed append is rolled back so the file can never
   gain a corrupt mid-file line.
+- `native.log` sits in the session directory from the moment the recording starts and holds
+  the `transcribe-cpp`/ggml diagnostics of that session (backend selection, weight
+  memory-mapping and promotion, scheduler buffers, per-decode timings). Every physical line
+  is stamped `UTC-ms level [source] message`, for example
+  `2026-12-31T14:05:11.482Z info  [transcript] parakeet: using cpu backend (strict)`;
+  embedded line breaks are split into separate stamped lines. Messages routed through
+  `transcribe_log_set` keep the real level and thread name. Dependency paths that write
+  directly to file descriptor 2 (`TRANSCRIBE_DUMP_DIR` debug output, geometry errors, ggml
+  backtraces) bypass that callback, so while a recording session is attached the app
+  redirects fd 2 through a pipe and records those writes as level `raw`, source `[stderr]`.
+  Stop joins the transcript worker, then restores fd 2 and joins the reader while the log is
+  still attached, draining every buffered line into the session before the sink detaches, so
+  tail errors are not lost. This keeps the terminal clean without discarding error
+  diagnostics. A failed fd 2 capture is recorded as a `native stderr capture off` note and
+  never fails the recording. The file is capped at 4 MiB per session (a truncation note
+  ends the file) and is diagnostic only: nothing in the app reads it back, and it never
+  affects recording. While no session is attached, lines go to a bounded in-memory preview
+  (256 lines / 64 KiB, oldest evicted under both caps) that is replayed into the next
+  session's file.
 - Collisions in the same second get a `-2`, `-3`, ... suffix.
 - `manifest.json` (schema version 3) records the app version, local and UTC start
   timestamps, VAD settings (`frame_ms`, `aggressiveness`, `pre_roll_ms`,
@@ -246,6 +266,7 @@ cargo run --release --example asr_link_probe   # sherpa-onnx + webrtc-vad + tran
 cargo test --test live_pulse -- --ignored   # needs a working PulseAudio/PipeWire-Pulse session
 cargo test --test live_transcribe -- --ignored   # pinned GGUFs reproduce the EN/ES fixture text
 cargo test --test live_speakers -- --ignored     # real STT-TTS store: match and non-match scores
+cargo test --test live_native_log -- --ignored   # pinned-model + raw fd2 diagnostics land in native.log
 DNOTETAKER_DIARIZATION_WAV=path/to/chunk.wav cargo test --test live_diarization -- --ignored
 ```
 
@@ -261,6 +282,16 @@ any dependency change; `transcribe-cpp`, `sherpa-onnx`, `webrtc-vad` and `zip` a
 pinned with `=` because a silent version move in one of them is what breaks the combined
 link. The pinned ASR fixtures live in `tests/fixtures/asr/` (synthetic TTS only, with a
 provenance manifest).
+
+The ignored `live_native_log` gate is the console-cleanliness and diagnostic-capture check:
+it attaches the native sink to a scratch `native.log`, installs `capture_stderr`, loads both
+pinned GGUFs, writes a raw stderr marker and runs a decode. It asserts that the parakeet and
+ecapa_tdnn load lines, a per-decode timing line and the raw-fd2 marker land in that file with
+a UTC millisecond stamp, level and source tag; that callback lines carry the calling thread
+name; and that dropping the guard detaches the sink. The offline `native_log_stderr` test
+covers raw fd 2 capture and restoration between sessions without loading a model. Run the
+ignored gate after any `transcribe-cpp` upgrade, whose releases have moved these messages
+before.
 
 Diarization tuning tools live in `tools/diarization/` (anonymized STT-TTS benchmark
 export, dry-run Rust runner, DER/boundary/fragmentation metrics); see
@@ -298,12 +329,15 @@ formats/rates, silence, and noise.
 | `src/transcribe.rs` | Pinned GGUF specs, model resolution/verification (size + cached sha256), WAV decode, 16 kHz mono conversion, language ID, `Transcriber` seam over `transcribe-cpp` |
 | `src/speakers.rs` | Read-only STT-TTS speaker store loader (`speakers.json` + `prototypes.npz`) and cosine matcher |
 | `src/transcript.rs` | `TranscriptEntry`, crash-safe `transcript.jsonl` writer/reader, byte-bounded supervised transcript worker |
-| `src/recorder.rs` | Recorder orchestration, `parec` workers, supervised diarizer threads/bounded queue, transcript worker wiring, chunk rotation, status |
+| `src/native_log.rs` | Process-global `transcribe-cpp`/ggml log sink plus fd 2 pipe capture: bounded preview, per-session `native.log`, byte cap |
+| `src/recorder.rs` | Recorder orchestration, `parec` workers, supervised diarizer threads/bounded queue, transcript worker wiring, native log/stderr capture lifecycle, chunk rotation, status |
 | `src/tui.rs` | Ratatui picker/recording UI, live-split checkbox, transcript pane, transcript review screen, key handling |
 | `examples/asr_link_probe.rs` | Build/run gate for the combined native link |
-| `tests/live_pulse.rs` | Ignored live PulseAudio smoke test (raw chunk + finalized intervention + end-to-end `transcript.jsonl`) |
+| `tests/live_pulse.rs` | Ignored live PulseAudio smoke test (raw chunk + finalized intervention + end-to-end `transcript.jsonl` + `native.log`) |
 | `tests/live_transcribe.rs` | Ignored real-model ASR check against `tests/fixtures/asr/` |
 | `tests/live_speakers.rs` | Ignored real STT-TTS store matching check |
+| `tests/live_native_log.rs` | Ignored gate that pinned-model and raw-fd2 diagnostics go to `native.log` |
+| `tests/native_log_stderr.rs` | Offline regression that direct fd 2 writes land in `native.log` and stderr is restored |
 | `tests/live_diarization.rs` | Ignored real-model streaming check on a WAV chunk (`DNOTETAKER_DIARIZATION_WAV`) |
 | `.omo/` | Local plan, evidence, and notepads (gitignored) |
 
