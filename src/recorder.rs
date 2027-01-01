@@ -216,6 +216,7 @@ pub struct Recorder {
   workers: Vec<Worker>,
   diarizers: Vec<JoinHandle<()>>,
   started: Instant,
+  started_at: DateTime<Local>,
   stop_flag: Arc<AtomicBool>,
   stopped: bool,
   live_split_enabled: bool,
@@ -492,6 +493,7 @@ impl Recorder {
       workers,
       diarizers,
       started: Instant::now(),
+      started_at,
       stop_flag,
       stopped: false,
       live_split_enabled,
@@ -515,6 +517,10 @@ impl Recorder {
 
   pub fn elapsed(&self) -> Duration {
     self.started.elapsed()
+  }
+
+  pub fn started_at(&self) -> &DateTime<Local> {
+    &self.started_at
   }
 
   pub fn tracks(&self) -> &[TrackInfo] {

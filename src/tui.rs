@@ -1,9 +1,9 @@
 use crate::pulse::{Device, Pulse, VIRTUAL_SINK_NAME, VirtualSink};
 use crate::recorder::{Recorder, RecorderOptions, TrackInfo, TrackState};
-use crate::transcript::{TranscriptEntry, read_transcript};
+use crate::transcript::{TranscriptEntry, read_transcript, transcript_path};
 use crate::vad::VadConfig;
 use anyhow::{Context, Result};
-use chrono::Local;
+use chrono::{DateTime, Local};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -30,6 +30,7 @@ const REVIEW_PAGE_FALLBACK: usize = 10;
 
 struct RecordingSnapshot {
   elapsed: Duration,
+  started_at: DateTime<Local>,
   session_dir: PathBuf,
   tracks: Vec<TrackInfo>,
   live_split: bool,
@@ -52,11 +53,14 @@ struct ReviewState {
   /// Start-time notes carried over from the session that just ended.
   notes: Vec<String>,
   lines: Vec<String>,
+  /// For each logical line, the (time, label) parts when it is a transcript header, so
+  /// the header can be wrapped with its two colors intact.
+  headers: Vec<Option<(String, String)>>,
   /// `lines` wrapped to the measured pane width. The paragraph is rendered without its own
   /// wrapping so a scroll offset in this list is exactly one terminal row per entry:
   /// `Paragraph::scroll` with `Wrap` offsets rendered rows, not logical lines, so a
   /// logical-line offset can never reach the tail of a wrapped transcript.
-  rows: Vec<String>,
+  rows: Vec<Line<'static>>,
   /// Row index where each logical line begins; `↑`/`↓` and paging snap to these.
   row_starts: Vec<usize>,
   /// Inner width `rows` were wrapped at; 0 until the first render measures the pane.
@@ -73,25 +77,27 @@ struct ReviewState {
 impl ReviewState {
   fn new(
     session_dir: PathBuf,
-    transcript_file: PathBuf,
+    started_at: DateTime<Local>,
     tracks: Vec<String>,
     notes: Vec<String>,
     dropped: u64,
     problem: Option<String>,
     stop_message: String,
   ) -> Self {
+    let transcript_file = transcript_path(&session_dir);
     let (entries, read_error) = match read_transcript(&transcript_file) {
       Ok(entries) => (entries, None),
       Err(error) => (Vec::new(), Some(format!("{error:#}"))),
     };
     let count = entries.len();
-    let lines = build_review_lines(&tracks, &entries);
+    let (lines, headers) = build_review_lines(&tracks, &entries, &started_at);
     Self {
       session_dir,
       transcript_file,
       tracks,
       notes,
       lines,
+      headers,
       rows: Vec::new(),
       row_starts: Vec::new(),
       width: 0,
@@ -110,7 +116,7 @@ impl ReviewState {
   fn measure(&mut self, inner_width: usize, inner_height: usize) {
     let width = inner_width.max(20);
     if self.width != width {
-      let (rows, row_starts) = wrap_display_rows(&self.lines, width);
+      let (rows, row_starts) = wrap_review_rows(&self.lines, &self.headers, width);
       self.rows = rows;
       self.row_starts = row_starts;
       self.width = width;
@@ -193,80 +199,258 @@ fn track_qualifier(track_id: &str) -> &str {
   }
 }
 
-fn format_clock(ms: u64) -> String {
-  let hours = ms / 3_600_000;
-  let minutes = (ms / 60_000) % 60;
-  let seconds = (ms / 1_000) % 60;
-  format!("{hours:02}:{minutes:02}:{seconds:02}")
+/// Local wall-clock time for a turn, derived from the session's local start and offset.
+fn format_local_time(started_at: &DateTime<Local>, offset_ms: u64) -> String {
+  let when = i64::try_from(offset_ms)
+    .ok()
+    .and_then(chrono::Duration::try_milliseconds)
+    .and_then(|delta| started_at.checked_add_signed(delta))
+    .unwrap_or(*started_at);
+  when.format("%H:%M:%S").to_string()
 }
 
-/// One transcript line: `00:01:02  01·Ada Q  text` (enrolled name when matched).
-fn transcript_line(entry: &TranscriptEntry) -> String {
-  format!(
-    "{}  {}·{}  {}",
-    format_clock(entry.start_ms),
-    track_qualifier(&entry.track_id),
-    entry.display_name(),
-    entry.text
+/// Header parts for a turn: local time `14:05:09` and `01·Ada Q` (enrolled name when
+/// matched), kept separate so each part gets its own color.
+fn transcript_header_parts(
+  entry: &TranscriptEntry,
+  started_at: &DateTime<Local>,
+) -> (String, String) {
+  (
+    format_local_time(started_at, entry.start_ms),
+    format!(
+      "{}·{}",
+      track_qualifier(&entry.track_id),
+      entry.display_name()
+    ),
   )
 }
 
 /// Review lines grouped per track, in track order, each entry in session time order.
-fn build_review_lines(tracks: &[String], entries: &[TranscriptEntry]) -> Vec<String> {
+/// Each entry is a header line (local time + speaker) followed by its transcript text.
+/// `headers` carries the header parts for entries at the same line index.
+fn build_review_lines(
+  tracks: &[String],
+  entries: &[TranscriptEntry],
+  started_at: &DateTime<Local>,
+) -> (Vec<String>, Vec<Option<(String, String)>>) {
   let mut lines = Vec::new();
+  let mut headers = Vec::new();
   for track in tracks {
     lines.push(format!("── {track} ──"));
+    headers.push(None);
     let mut shown = 0usize;
     for entry in entries.iter().filter(|entry| &entry.track_id == track) {
-      lines.push(transcript_line(entry));
+      let (time, label) = transcript_header_parts(entry, started_at);
+      lines.push(format!("{time}  {label}"));
+      headers.push(Some((time, label)));
+      lines.push(entry.text.clone());
+      headers.push(None);
       shown += 1;
     }
     if shown == 0 {
       lines.push("  (no transcript lines)".to_string());
+      headers.push(None);
     }
   }
-  lines
+  (lines, headers)
 }
 
-/// Greedy word wrap of review lines into display rows no wider than `width`, returning the
-/// rows plus the row each logical line starts on. The review screen renders these rows
-/// directly (no widget wrapping), which is what keeps `↑`/`↓`, paging and `End` honest when
-/// transcript sentences are longer than the terminal.
-fn wrap_display_rows(lines: &[String], width: usize) -> (Vec<String>, Vec<usize>) {
+/// Greedy word wrap of one line into display rows no wider than `width`.
+fn wrap_text_rows(line: &str, width: usize) -> Vec<String> {
   let width = width.max(1);
   let mut rows: Vec<String> = Vec::new();
-  let mut starts: Vec<usize> = Vec::with_capacity(lines.len());
-  for line in lines {
-    starts.push(rows.len());
-    let mut current = String::new();
-    for word in line.split_whitespace() {
-      let joined = if current.is_empty() {
-        word.to_string()
-      } else {
-        format!("{current} {word}")
-      };
-      if joined.chars().count() <= width {
-        current = joined;
+  let mut current = String::new();
+  for word in line.split_whitespace() {
+    let joined = if current.is_empty() {
+      word.to_string()
+    } else {
+      format!("{current} {word}")
+    };
+    if joined.chars().count() <= width {
+      current = joined;
+      continue;
+    }
+    if !current.is_empty() {
+      rows.push(std::mem::take(&mut current));
+    }
+    // A single word wider than the pane is hard-split so it still reaches the screen.
+    let mut rest = word.to_string();
+    while rest.chars().count() > width {
+      rows.push(rest.chars().take(width).collect());
+      rest = rest.chars().skip(width).collect();
+    }
+    current = rest;
+  }
+  if current.is_empty() {
+    rows.push(String::new());
+  } else {
+    rows.push(current);
+  }
+  rows
+}
+
+/// Wraps whitespace-separated words while preserving each part's style. The greedy
+/// wrapping matches `wrap_text_rows`, including hard-splitting long words.
+fn wrap_styled_words(parts: &[(&str, Style)], width: usize) -> Vec<Line<'static>> {
+  let width = width.max(1);
+  let mut rows: Vec<Line<'static>> = Vec::new();
+  let mut current: Vec<Span<'static>> = Vec::new();
+  let mut current_width = 0usize;
+  for &(text, style) in parts {
+    for word in text.split_whitespace() {
+      let word_len = word.chars().count();
+      if current_width > 0 && current_width + 1 + word_len <= width {
+        current.push(Span::raw(" "));
+        current.push(Span::styled(word.to_string(), style));
+        current_width += 1 + word_len;
         continue;
       }
-      if !current.is_empty() {
-        rows.push(std::mem::take(&mut current));
+      if current_width > 0 {
+        rows.push(Line::from(std::mem::take(&mut current)));
       }
-      // A single word wider than the pane is hard-split so it still reaches the screen.
+      if word_len <= width {
+        current.push(Span::styled(word.to_string(), style));
+        current_width = word_len;
+        continue;
+      }
       let mut rest = word.to_string();
       while rest.chars().count() > width {
-        rows.push(rest.chars().take(width).collect());
+        let chunk: String = rest.chars().take(width).collect();
         rest = rest.chars().skip(width).collect();
+        rows.push(Line::from(Span::styled(chunk, style)));
       }
-      current = rest;
+      let rest_len = rest.chars().count();
+      current.push(Span::styled(rest, style));
+      current_width = rest_len;
     }
-    if current.is_empty() {
-      rows.push(String::new());
-    } else {
-      rows.push(current);
+  }
+  if current.is_empty() {
+    rows.push(Line::from(String::new()));
+  } else {
+    rows.push(Line::from(current));
+  }
+  rows
+}
+
+/// Header row with time and speaker label in distinct colors.
+fn wrap_header_line(time: &str, label: &str, width: usize) -> Vec<Line<'static>> {
+  wrap_styled_words(
+    &[
+      (time, Style::default().fg(Color::Cyan)),
+      (label, Style::default().fg(Color::Yellow)),
+    ],
+    width,
+  )
+}
+
+/// Wraps review lines with transcript headers colored by part and all other lines plain.
+fn wrap_review_rows(
+  lines: &[String],
+  headers: &[Option<(String, String)>],
+  width: usize,
+) -> (Vec<Line<'static>>, Vec<usize>) {
+  let width = width.max(1);
+  let mut rows: Vec<Line<'static>> = Vec::new();
+  let mut starts = Vec::with_capacity(lines.len());
+  for (line, header) in lines.iter().zip(headers) {
+    starts.push(rows.len());
+    match header {
+      Some((time, label)) => rows.extend(wrap_header_line(time, label, width)),
+      None => rows.extend(wrap_text_rows(line, width).into_iter().map(Line::from)),
     }
   }
   (rows, starts)
+}
+
+fn push_wrapped_styled(lines: &mut Vec<Line<'static>>, text: &str, width: usize, style: Style) {
+  for row in wrap_text_rows(text, width) {
+    lines.push(Line::from(Span::styled(row, style)));
+  }
+}
+
+/// Keyboard scroll state for the live recording transcript pane. It scrolls by display
+/// rows so even one very long wrapped turn stays traversable, follows the newest turns
+/// by default, and resumes following when scrolled back to the last page.
+#[derive(Debug, Clone)]
+struct LiveTranscriptScroll {
+  rows: usize,
+  page: usize,
+  scroll: usize,
+  follow_tail: bool,
+}
+
+impl Default for LiveTranscriptScroll {
+  fn default() -> Self {
+    Self {
+      rows: 0,
+      page: REVIEW_PAGE_FALLBACK,
+      scroll: 0,
+      follow_tail: true,
+    }
+  }
+}
+
+impl LiveTranscriptScroll {
+  fn last_page(&self) -> usize {
+    self.rows.saturating_sub(self.page.max(1))
+  }
+
+  fn update(&mut self, rows: usize, page: usize) {
+    self.rows = rows;
+    self.page = page.max(1);
+    let last = self.last_page();
+    if self.follow_tail || self.scroll >= last {
+      self.scroll = last;
+      self.follow_tail = true;
+    }
+  }
+
+  fn scroll_line(&mut self, delta: isize) {
+    let last = self.last_page();
+    if last == 0 {
+      self.scroll = 0;
+      self.follow_tail = true;
+      return;
+    }
+    if delta > 0 {
+      if self.follow_tail {
+        return;
+      }
+      self.scroll = (self.scroll + 1).min(last);
+      if self.scroll >= last {
+        self.scroll = last;
+        self.follow_tail = true;
+      }
+    } else {
+      self.follow_tail = false;
+      self.scroll = self.scroll.saturating_sub(1).min(last);
+    }
+  }
+
+  fn scroll_page(&mut self, delta: isize) {
+    let last = self.last_page();
+    if last == 0 {
+      self.scroll = 0;
+      self.follow_tail = true;
+      return;
+    }
+    if delta > 0 {
+      if self.follow_tail {
+        return;
+      }
+      let target = self.scroll.saturating_add(self.page.max(1));
+      if target >= last {
+        self.scroll = last;
+        self.follow_tail = true;
+      } else {
+        self.scroll = target;
+        self.follow_tail = false;
+      }
+    } else {
+      self.scroll = self.scroll.saturating_sub(self.page.max(1)).min(last);
+      self.follow_tail = false;
+    }
+  }
 }
 
 /// Why transcription is off for this session: the recorder's own note when it has one
@@ -307,6 +491,7 @@ pub struct App {
   focus: PickerFocus,
   live_split: bool,
   live_split_unavailable: bool,
+  live_transcript: LiveTranscriptScroll,
   mode: Mode,
   message: Option<String>,
   notes_root: PathBuf,
@@ -345,6 +530,7 @@ impl App {
       focus: PickerFocus::Sources,
       live_split: true,
       live_split_unavailable: false,
+      live_transcript: LiveTranscriptScroll::default(),
       mode: Mode::Picker,
       message: None,
       notes_root,
@@ -468,6 +654,7 @@ impl App {
       Ok(recorder) => {
         self.live_split_unavailable = recorder.warning().is_some();
         self.message = recorder.warning().map(str::to_string);
+        self.live_transcript = LiveTranscriptScroll::default();
         self.mode = Mode::Recording(recorder);
       }
       Err(error) => {
@@ -483,13 +670,13 @@ impl App {
       return;
     };
     let session_dir = recorder.session_dir().to_path_buf();
+    let started_at = *recorder.started_at();
     let warning = recorder.warning().map(str::to_string);
     let tracks: Vec<String> = recorder
       .tracks()
       .iter()
       .map(|track| track.id.clone())
       .collect();
-    let transcript_file = recorder.transcript_path();
     let transcription_on = recorder.transcription_enabled();
     let notes: Vec<String> = recorder.notes().to_vec();
     let mut message = match recorder.stop() {
@@ -511,7 +698,7 @@ impl App {
     self.message = Some(message.clone());
     self.mode = Mode::Review(ReviewState::new(
       session_dir,
-      transcript_file,
+      started_at,
       tracks,
       notes,
       dropped,
@@ -577,6 +764,14 @@ impl App {
         } else if matches!(key.code, KeyCode::Char('s') | KeyCode::Enter) {
           // Stop, then review the transcript of the session that just ended.
           self.stop_recording();
+        } else {
+          match key.code {
+            KeyCode::Up => self.live_transcript.scroll_line(-1),
+            KeyCode::Down => self.live_transcript.scroll_line(1),
+            KeyCode::PageUp => self.live_transcript.scroll_page(-1),
+            KeyCode::PageDown => self.live_transcript.scroll_page(1),
+            _ => {}
+          }
         }
       }
       Mode::Picker => {
@@ -767,7 +962,7 @@ impl App {
     );
   }
 
-  fn render_recording(&self, frame: &mut Frame, snapshot: &RecordingSnapshot) {
+  fn render_recording(&mut self, frame: &mut Frame, snapshot: &RecordingSnapshot) {
     let [header_area, info_area, main_area, message_area, footer_area] = Layout::vertical([
       Constraint::Length(1),
       Constraint::Length(1),
@@ -852,33 +1047,51 @@ impl App {
       tracks_area,
     );
 
-    let mut transcript_lines: Vec<Line> = Vec::new();
+    let transcript_width = (transcript_area.width as usize).saturating_sub(2).max(1);
+    let mut transcript_lines: Vec<Line<'static>> = Vec::new();
     if let Some(warning) = transcript_warning(
       snapshot.transcript_dropped,
       snapshot.transcript_problem.as_deref(),
     ) {
-      transcript_lines.push(Line::from(Span::styled(
-        format!("! {warning}"),
+      push_wrapped_styled(
+        &mut transcript_lines,
+        &format!("! {warning}"),
+        transcript_width,
         Style::default().fg(Color::Red),
-      )));
+      );
     }
     if !snapshot.transcript_available {
       // Prefer the recorder's own reason (missing pinned model, live splitting off) over
       // the generic hint so the operator learns what to install.
-      transcript_lines.push(Line::from(Span::styled(
-        format!(
+      push_wrapped_styled(
+        &mut transcript_lines,
+        &format!(
           "Transcription off: {}",
           transcript_off_reason(&snapshot.notes)
         ),
+        transcript_width,
         Style::default().fg(Color::DarkGray),
-      )));
+      );
     }
-    let visible = transcript_area.height.saturating_sub(2) as usize;
-    let budget = visible.saturating_sub(transcript_lines.len()).max(1);
-    let start = snapshot.transcript.len().saturating_sub(budget);
-    for entry in &snapshot.transcript[start..] {
-      transcript_lines.push(Line::from(transcript_line(entry)));
+    for entry in &snapshot.transcript {
+      let (time, label) = transcript_header_parts(entry, &snapshot.started_at);
+      transcript_lines.extend(wrap_header_line(&time, &label, transcript_width));
+      push_wrapped_styled(
+        &mut transcript_lines,
+        &entry.text,
+        transcript_width,
+        Style::default(),
+      );
     }
+    let visible = (transcript_area.height.saturating_sub(2) as usize).max(1);
+    let row_count = transcript_lines.len();
+    self.live_transcript.update(row_count, visible);
+    let scroll = self.live_transcript.scroll;
+    let transcript_lines: Vec<Line> = transcript_lines
+      .into_iter()
+      .skip(scroll)
+      .take(visible)
+      .collect();
     frame.render_widget(
       Paragraph::new(transcript_lines).block(Block::bordered().title("Transcript")),
       transcript_area,
@@ -891,7 +1104,7 @@ impl App {
       );
     }
     frame.render_widget(
-      Paragraph::new("s / Enter stop & review transcript   ·   q stop & quit")
+      Paragraph::new("↑/↓ PgUp/PgDn scroll   ·   s / Enter stop & review   ·   q stop & quit")
         .style(Style::default().fg(Color::DarkGray)),
       footer_area,
     );
@@ -908,6 +1121,7 @@ impl App {
         let shared = recorder.transcript_shared();
         Some(RecordingSnapshot {
           elapsed: recorder.elapsed(),
+          started_at: *recorder.started_at(),
           session_dir: recorder.session_dir().to_path_buf(),
           tracks: recorder.tracks().to_vec(),
           live_split: recorder.live_split_enabled(),
@@ -994,8 +1208,7 @@ impl App {
           notes_area,
         );
       }
-      let rows: Vec<Line> = state.rows.iter().cloned().map(Line::from).collect();
-      let paragraph = Paragraph::new(rows)
+      let paragraph = Paragraph::new(state.rows.clone())
         .block(Block::bordered().title("Transcript (per track)"))
         .scroll((state.scroll as u16, 0));
       frame.render_widget(paragraph, main_area);
@@ -1122,8 +1335,16 @@ fn format_bytes(bytes: u64) -> String {
 mod tests {
   use super::*;
   use anyhow::anyhow;
+  use chrono::TimeZone;
   use std::path::Path;
   use std::sync::{Arc, Mutex};
+
+  fn started_time() -> DateTime<Local> {
+    Local
+      .with_ymd_and_hms(2026, 12, 31, 14, 5, 9)
+      .single()
+      .unwrap()
+  }
 
   fn fake_pulse() -> (Pulse, Arc<Mutex<Vec<Vec<String>>>>) {
     let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
@@ -1275,20 +1496,20 @@ mod tests {
     dir
   }
 
-  fn write_transcript(dir: &Path, entries: &[TranscriptEntry]) -> PathBuf {
+  fn write_transcript(dir: &Path, entries: &[TranscriptEntry]) {
     let path = dir.join("transcript.jsonl");
     let mut writer = crate::transcript::TranscriptWriter::new(&path);
     for entry in entries {
       writer.append(entry).unwrap();
     }
     writer.sync_to_disk().unwrap();
-    path
   }
 
   fn review_state(dir: &Path, tracks: &[&str], entries: &[TranscriptEntry]) -> ReviewState {
+    write_transcript(dir, entries);
     ReviewState::new(
       dir.to_path_buf(),
-      write_transcript(dir, entries),
+      started_time(),
       tracks.iter().map(|track| track.to_string()).collect(),
       vec![
         "speaker names off: no speakers.json in speakers".to_string(),
@@ -1326,29 +1547,116 @@ mod tests {
   }
 
   #[test]
+  fn local_time_uses_session_start_and_crosses_midnight() {
+    assert_eq!(format_local_time(&started_time(), 0), "14:05:09");
+    assert_eq!(format_local_time(&started_time(), 1_200), "14:05:10");
+    let late = Local
+      .with_ymd_and_hms(2026, 12, 31, 23, 59, 59)
+      .single()
+      .unwrap();
+    assert_eq!(format_local_time(&late, 2_000), "00:00:01");
+  }
+
+  #[test]
+  fn header_colors_time_and_name_differently() {
+    let rows = wrap_header_line("14:05:09", "01·Ada Q", 80);
+    assert_eq!(rows.len(), 1);
+    let spans = &rows[0].spans;
+    let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
+    assert_eq!(text, "14:05:09 01·Ada Q");
+    assert_eq!(spans[0].style.fg, Some(Color::Cyan));
+    assert_eq!(spans[1].content.as_ref(), " ");
+    assert!(
+      spans[1..]
+        .iter()
+        .filter(|span| span.content.as_ref() != " ")
+        .all(|span| span.style.fg == Some(Color::Yellow)),
+      "speaker label must use its own color: {spans:?}"
+    );
+  }
+
+  #[test]
+  fn live_transcript_scrolls_with_keys_and_resumes_following_at_tail() {
+    let mut state = LiveTranscriptScroll::default();
+    state.update(41, 12);
+    assert!(state.follow_tail);
+    assert_eq!(state.scroll, 29);
+
+    state.scroll_line(-1);
+    assert!(!state.follow_tail);
+    assert_eq!(state.scroll, 28);
+    state.scroll_page(-1);
+    assert_eq!(state.scroll, 16);
+    state.scroll_line(1);
+    assert_eq!(state.scroll, 17);
+    state.scroll_page(1);
+    assert!(state.follow_tail);
+    assert_eq!(state.scroll, 29);
+
+    state.scroll_line(-1);
+    assert_eq!(state.scroll, 28);
+    state.update(51, 12);
+    assert!(!state.follow_tail);
+    assert_eq!(state.scroll, 28, "new turns must not move a scrolled view");
+    state.scroll_page(1);
+    assert!(state.follow_tail);
+    assert_eq!(state.scroll, 39);
+
+    // A single wrapped line taller than the page is still traversed row by row.
+    state.update(30, 10);
+    assert!(state.follow_tail);
+    state.scroll_page(-1);
+    assert!(!state.follow_tail);
+    state.scroll_page(-1);
+    assert_eq!(state.scroll, 0);
+    state.scroll_line(1);
+    assert_eq!(state.scroll, 1);
+    state.scroll_page(1);
+    assert_eq!(state.scroll, 11);
+
+    let mut short = LiveTranscriptScroll::default();
+    short.update(3, 12);
+    assert!(short.follow_tail);
+    short.scroll_line(-1);
+    assert!(short.follow_tail);
+    assert_eq!(short.scroll, 0);
+  }
+
+  #[test]
   fn wrap_display_rows_splits_long_lines_and_tracks_line_starts() {
     let lines = vec![
       "── 01-mic ──".to_string(),
-      "00:00:00  01·S1  one two three four five six seven eight nine ten".to_string(),
+      "14:05:09  01·S1  one two three four five six seven eight nine ten".to_string(),
     ];
-    let (rows, starts) = wrap_display_rows(&lines, 20);
+    let (rows, starts) = wrap_review_rows(&lines, &[None, None], 20);
+    let texts: Vec<String> = rows
+      .iter()
+      .map(|row| row.spans.iter().map(|span| span.content.as_ref()).collect())
+      .collect();
     assert!(
-      rows.len() > lines.len(),
-      "the long line must wrap: {rows:?}"
+      texts.len() > lines.len(),
+      "the long line must wrap: {texts:?}"
     );
     assert!(
-      rows.iter().all(|row| row.chars().count() <= 20),
-      "no row may exceed the pane width: {rows:?}"
+      texts.iter().all(|row| row.chars().count() <= 20),
+      "no row may exceed the pane width: {texts:?}"
     );
     assert_eq!(starts, vec![0, 1], "one start per logical line");
-    let rejoined = rows.join(" ");
+    let rejoined = texts.join(" ");
     assert!(
       rejoined.contains("one") && rejoined.contains("ten"),
-      "wrapping must not drop text: {rows:?}"
+      "wrapping must not drop text: {texts:?}"
     );
-    let (empty_rows, empty_starts) = wrap_display_rows(&[String::new()], 10);
-    assert_eq!(empty_rows, vec![String::new()]);
+    let (empty_rows, empty_starts) = wrap_review_rows(&[String::new()], &[None], 10);
+    assert_eq!(empty_rows.len(), 1);
     assert_eq!(empty_starts, vec![0]);
+    assert!(
+      empty_rows[0]
+        .spans
+        .iter()
+        .all(|span| span.content.is_empty()),
+      "an empty line stays one empty display row"
+    );
   }
 
   #[test]
@@ -1368,10 +1676,13 @@ mod tests {
       state.lines,
       vec![
         "── 01-mic ──".to_string(),
-        "00:00:00  01·S1  first".to_string(),
-        "00:00:01  01·Ada Q  second".to_string(),
+        "14:05:09  01·S1".to_string(),
+        "first".to_string(),
+        "14:05:10  01·Ada Q".to_string(),
+        "second".to_string(),
         "── 02-out ──".to_string(),
-        "00:00:00  02·U  third".to_string(),
+        "14:05:09  02·U".to_string(),
+        "third".to_string(),
       ]
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -1382,7 +1693,7 @@ mod tests {
     let dir = transcript_dir("review-empty");
     let state = ReviewState::new(
       dir.clone(),
-      dir.join("transcript.jsonl"),
+      started_time(),
       vec!["01-mic".to_string(), "02-out".to_string()],
       Vec::new(),
       0,
@@ -1401,10 +1712,10 @@ mod tests {
       ]
     );
 
-    std::fs::write(dir.join("broken.jsonl"), "not json\n{oops\n").unwrap();
+    std::fs::write(dir.join("transcript.jsonl"), "not json\n{oops\n").unwrap();
     let broken = ReviewState::new(
       dir.clone(),
-      dir.join("broken.jsonl"),
+      started_time(),
       vec!["01-mic".to_string()],
       Vec::new(),
       0,
@@ -1430,21 +1741,22 @@ mod tests {
     let entries: Vec<TranscriptEntry> = (0..40)
       .map(|index| entry("01-mic", index as u64 * 1_000, "S1", None, "line"))
       .collect();
-    // A 12-row inner pane over 41 single-row lines: the last reachable offset is 29, so no
-    // scroll position can leave blank rows under the transcript.
+    // A 12-row inner pane over 81 single-row lines (track header + two lines per entry):
+    // the last reachable offset is 69, so no scroll position can leave blank rows under
+    // the transcript.
     let mut state = measured_state(&dir, &["01-mic"], &entries, 120, 12);
-    assert_eq!(state.rows.len(), 41);
+    assert_eq!(state.rows.len(), 81);
     assert_eq!(state.page, 12);
     state.scroll_line(1);
     assert_eq!(state.scroll, 1);
     state.scroll_page(1);
     assert_eq!(state.scroll, 13);
     state.scroll_to_end();
-    assert_eq!(state.scroll, 29, "End shows the last page, never past it");
+    assert_eq!(state.scroll, 69, "End shows the last page, never past it");
     state.scroll_line(1);
-    assert_eq!(state.scroll, 29, "scrolling further must not overshoot");
+    assert_eq!(state.scroll, 69, "scrolling further must not overshoot");
     state.scroll_page(-1);
-    assert_eq!(state.scroll, 17);
+    assert_eq!(state.scroll, 57);
     state.scroll = 5;
     state.scroll_page(-1);
     assert_eq!(state.scroll, 0);
@@ -1460,13 +1772,20 @@ mod tests {
     let entries: Vec<TranscriptEntry> = (0..6)
       .map(|index| entry("01-mic", index as u64 * 1_000, "S1", None, long))
       .collect();
-    // 60 columns and 6 rows: each 89-column transcript line wraps to 2 rows, so the tail was
-    // unreachable while the offset was counted in logical lines (the old bug: `End` landed at
-    // row 6 of 13).
+    // 60 columns and 6 rows: each entry is a one-row header plus a 72-column text line
+    // that wraps to 2 rows, so every entry takes 3 rows. Wrapping must keep the tail
+    // reachable through the display-row scroll offset.
     let mut state = measured_state(&dir, &["01-mic"], &entries, 60, 6);
-    assert_eq!(state.lines.len(), 7, "one header + six entries");
-    assert_eq!(state.rows.len(), 13, "header + 6 x 2 wrapped rows");
-    assert_eq!(state.row_starts, vec![0, 1, 3, 5, 7, 9, 11]);
+    assert_eq!(
+      state.lines.len(),
+      13,
+      "track header + six entries x 2 lines"
+    );
+    assert_eq!(state.rows.len(), 19, "track header + 6 x 3 wrapped rows");
+    assert_eq!(
+      state.row_starts,
+      vec![0, 1, 2, 4, 5, 7, 8, 10, 11, 13, 14, 16, 17]
+    );
 
     state.scroll_page(1);
     assert_eq!(
@@ -1509,7 +1828,7 @@ mod tests {
     app.handle_key(press(KeyCode::PageUp)).unwrap();
     assert_eq!(app.mode_scroll(), Some(1));
     app.handle_key(press(KeyCode::End)).unwrap();
-    assert_eq!(app.mode_scroll(), Some(29));
+    assert_eq!(app.mode_scroll(), Some(69));
     app.handle_key(press(KeyCode::Home)).unwrap();
     assert_eq!(app.mode_scroll(), Some(0));
     assert!(!app.should_quit);

@@ -235,15 +235,20 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   `f` refresh sources, `q`/`Esc`/`Ctrl-C` quit.
 - Recording: sources locked; a transcript pane under the track list shows the session's
   transcript snapshot (newest kept in view) plus a red dropped-lines warning, and names the
-  recorder's own reason when transcription is off; the picker checkbox keeps showing
-  `(model unavailable)` after a start whose speaker model failed to load; `s`/`Enter`
-  stop, finalize, and open the transcript review screen; `q`/`Ctrl-C` stop and quit.
-  Stopping finalizes all open chunks and `sync_all`s `transcript.jsonl`.
-- Review (`Mode::Review`): per-track transcript of the session that just ended with
-  track-qualified labels (`01·S2`, `01·Ada Q` when the store matched), pre-wrapped into the
-  pane's display rows so `↑/↓` step one whole transcript line and `End` always lands on the
-  newest line; `PgUp`/`PgDn` one page, `Home`/`End` jump, `Enter`/`Esc` back to the picker,
-  `q`/`Ctrl-C` quit. A status line above the list shows `Recorder::notes`. A dropped-lines counter, transcript problem, or unreadable/corrupt
+  recorder's own reason when transcription is off; each turn renders a local wall-clock
+  header line (session local start + `start_ms`, `HH:MM:SS`, cyan) with the track-qualified
+  speaker label (yellow), then the transcript text below it, both wrapped to the pane width so
+  long text is never clipped; the pane follows the newest turns until `↑`/`↓` or
+  `PgUp`/`PgDn` scroll the history by wrapped row/page, with `↓`/`PgDn` back at the last
+  page resuming auto-follow (no mouse support); the picker checkbox keeps showing
+  `(model unavailable)` after a start whose speaker model failed to load; `s`/`Enter` stop,
+  finalize, and open the transcript review screen; `q`/`Ctrl-C` stop and quit. Stopping
+  finalizes all open chunks and `sync_all`s `transcript.jsonl`.
+- Review (`Mode::Review`): per-track transcript of the session that just ended with the
+  same two-line turn layout (local wall-clock `HH:MM:SS` in cyan + track-qualified label
+  in yellow, then text), pre-wrapped into the pane's display rows so `↑/↓` step one whole transcript line
+  and `End` always lands on the newest line; `PgUp`/`PgDn` one page, `Home`/`End` jump,
+  `Enter`/`Esc` back to the picker, `q`/`Ctrl-C` quit. A status line above the list shows `Recorder::notes`. A dropped-lines counter, transcript problem, or unreadable/corrupt
   transcript is reported on the review info line instead of failing the stop.
 - Empty selection, unsupported source, provisioning failure, and track errors are shown
   in-app; do not panic the TUI for recoverable PulseAudio errors.

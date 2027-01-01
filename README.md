@@ -89,17 +89,25 @@ and whether live splitting is on:
 
 | Key | Recording action |
 |---|---|
+| `↑` / `↓` | Scroll transcript history one wrapped row |
+| `PgUp` / `PgDn` | Scroll transcript history one page |
 | `s` / `Enter` | Stop, finalize, and open the transcript review screen |
 | `q` / `Ctrl-C` | Stop, finalize, and quit |
 
 While recording, a transcript pane under the track list shows the recognized turns of
 this session as they land (newest at the bottom, with a red warning line if any turn was
-dropped, and the recorder's own reason when transcription is off). After `s` / `Enter`,
-the review screen shows that session's transcript grouped per track, using track-qualified
-speaker labels (`01·S2`, or `01·Ada Q` when a name from the speaker store matched). Long
-sentences wrap inside the pane while `↑`/`↓` still step whole transcript lines, and the
-screen's status line repeats the session's start-time notes (live splitting, speaker-store
-hashes, transcript off reason):
+dropped, and the recorder's own reason when transcription is off). Each turn uses two
+parts: a header line with the local wall-clock time in cyan and track-qualified speaker
+label in yellow (`14:05:09  01·S2`, or `01·Ada Q` when a name from the speaker store
+matched), followed by the recognized transcript text. Text wraps to the pane width (long
+words are split) so nothing is clipped. The pane follows the newest turns until you scroll
+up with `↑`/`PgUp`; scrolling back down to the last page with `↓`/`PgDn` resumes following.
+After `s` / `Enter`, the review screen shows that session's
+transcript grouped per track in the same two-line format, with local time derived from
+the session's local start and each turn's offset. Long sentences wrap inside the pane
+while `↑`/`↓` still step whole transcript lines, and the screen's status line repeats
+the session's start-time notes (live splitting, speaker-store hashes, transcript off
+reason):
 
 | Key | Transcript review action |
 |---|---|
