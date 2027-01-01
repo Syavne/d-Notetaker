@@ -98,7 +98,7 @@ While recording, a transcript pane under the track list shows the recognized tur
 this session as they land (newest at the bottom, with a red warning line if any turn was
 dropped, and the recorder's own reason when transcription is off). Each turn uses two
 parts: a header line with the local wall-clock time in cyan and track-qualified speaker
-label in yellow (`14:05:09  01·S2`, or `01·Ada Q` when a name from the speaker store
+label in yellow (`14:05:09 01·S2`, or `01·Ada Q` when a name from the speaker store
 matched), followed by the recognized transcript text. Text wraps to the pane width (long
 words are split) so nothing is clipped. The pane follows the newest turns until you scroll
 up with `↑`/`PgUp`; scrolling back down to the last page with `↓`/`PgDn` resumes following.

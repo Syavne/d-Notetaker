@@ -241,7 +241,7 @@ fn build_review_lines(
     let mut shown = 0usize;
     for entry in entries.iter().filter(|entry| &entry.track_id == track) {
       let (time, label) = transcript_header_parts(entry, started_at);
-      lines.push(format!("{time}  {label}"));
+      lines.push(format!("{time} {label}"));
       headers.push(Some((time, label)));
       lines.push(entry.text.clone());
       headers.push(None);
@@ -368,6 +368,16 @@ fn push_wrapped_styled(lines: &mut Vec<Line<'static>>, text: &str, width: usize,
   }
 }
 
+/// Wrapped transcript rows for the live pane, rebuilt only when the snapshot or pane
+/// width changes so the draw loop clones just the visible window instead of re-wrapping
+/// the whole bounded snapshot every frame.
+#[derive(Debug, Default)]
+struct LiveTranscriptCache {
+  width: usize,
+  entries: Vec<TranscriptEntry>,
+  rows: Vec<Line<'static>>,
+}
+
 /// Keyboard scroll state for the live recording transcript pane. It scrolls by display
 /// rows so even one very long wrapped turn stays traversable, follows the newest turns
 /// by default, and resumes following when scrolled back to the last page.
@@ -399,9 +409,8 @@ impl LiveTranscriptScroll {
     self.rows = rows;
     self.page = page.max(1);
     let last = self.last_page();
-    if self.follow_tail || self.scroll >= last {
+    if self.follow_tail || self.scroll > last {
       self.scroll = last;
-      self.follow_tail = true;
     }
   }
 
@@ -492,6 +501,7 @@ pub struct App {
   live_split: bool,
   live_split_unavailable: bool,
   live_transcript: LiveTranscriptScroll,
+  live_transcript_cache: LiveTranscriptCache,
   mode: Mode,
   message: Option<String>,
   notes_root: PathBuf,
@@ -531,6 +541,7 @@ impl App {
       live_split: true,
       live_split_unavailable: false,
       live_transcript: LiveTranscriptScroll::default(),
+      live_transcript_cache: LiveTranscriptCache::default(),
       mode: Mode::Picker,
       message: None,
       notes_root,
@@ -655,6 +666,7 @@ impl App {
         self.live_split_unavailable = recorder.warning().is_some();
         self.message = recorder.warning().map(str::to_string);
         self.live_transcript = LiveTranscriptScroll::default();
+        self.live_transcript_cache = LiveTranscriptCache::default();
         self.mode = Mode::Recording(recorder);
       }
       Err(error) => {
@@ -1048,13 +1060,15 @@ impl App {
     );
 
     let transcript_width = (transcript_area.width as usize).saturating_sub(2).max(1);
-    let mut transcript_lines: Vec<Line<'static>> = Vec::new();
+    // Warnings and the transcription-off reason stay pinned above the scrolled turns so
+    // they remain visible while the pane follows the newest turns.
+    let mut status_lines: Vec<Line<'static>> = Vec::new();
     if let Some(warning) = transcript_warning(
       snapshot.transcript_dropped,
       snapshot.transcript_problem.as_deref(),
     ) {
       push_wrapped_styled(
-        &mut transcript_lines,
+        &mut status_lines,
         &format!("! {warning}"),
         transcript_width,
         Style::default().fg(Color::Red),
@@ -1064,7 +1078,7 @@ impl App {
       // Prefer the recorder's own reason (missing pinned model, live splitting off) over
       // the generic hint so the operator learns what to install.
       push_wrapped_styled(
-        &mut transcript_lines,
+        &mut status_lines,
         &format!(
           "Transcription off: {}",
           transcript_off_reason(&snapshot.notes)
@@ -1073,25 +1087,38 @@ impl App {
         Style::default().fg(Color::DarkGray),
       );
     }
-    for entry in &snapshot.transcript {
-      let (time, label) = transcript_header_parts(entry, &snapshot.started_at);
-      transcript_lines.extend(wrap_header_line(&time, &label, transcript_width));
-      push_wrapped_styled(
-        &mut transcript_lines,
-        &entry.text,
-        transcript_width,
-        Style::default(),
-      );
+    if self.live_transcript_cache.width != transcript_width
+      || self.live_transcript_cache.entries != snapshot.transcript
+    {
+      let mut rows: Vec<Line<'static>> = Vec::new();
+      for entry in &snapshot.transcript {
+        let (time, label) = transcript_header_parts(entry, &snapshot.started_at);
+        rows.extend(wrap_header_line(&time, &label, transcript_width));
+        push_wrapped_styled(&mut rows, &entry.text, transcript_width, Style::default());
+      }
+      self.live_transcript_cache = LiveTranscriptCache {
+        width: transcript_width,
+        entries: snapshot.transcript.clone(),
+        rows,
+      };
     }
-    let visible = (transcript_area.height.saturating_sub(2) as usize).max(1);
-    let row_count = transcript_lines.len();
-    self.live_transcript.update(row_count, visible);
+    let inner_height = transcript_area.height.saturating_sub(2) as usize;
+    status_lines.truncate(status_lines.len().min(inner_height));
+    let status_rows = status_lines.len();
+    let pane_rows = inner_height.saturating_sub(status_rows);
+    let row_count = self.live_transcript_cache.rows.len();
+    self.live_transcript.update(row_count, pane_rows);
     let scroll = self.live_transcript.scroll;
-    let transcript_lines: Vec<Line> = transcript_lines
-      .into_iter()
-      .skip(scroll)
-      .take(visible)
-      .collect();
+    let mut transcript_lines = status_lines;
+    transcript_lines.extend(
+      self
+        .live_transcript_cache
+        .rows
+        .iter()
+        .skip(scroll)
+        .take(pane_rows)
+        .cloned(),
+    );
     frame.render_widget(
       Paragraph::new(transcript_lines).block(Block::bordered().title("Transcript")),
       transcript_area,
@@ -1602,6 +1629,19 @@ mod tests {
     assert!(state.follow_tail);
     assert_eq!(state.scroll, 39);
 
+    // Growing the pane while scrolled up clamps the offset without resuming follow.
+    let mut scrolled = LiveTranscriptScroll::default();
+    scrolled.update(51, 12);
+    scrolled.scroll_line(-1);
+    assert!(!scrolled.follow_tail);
+    assert_eq!(scrolled.scroll, 38);
+    scrolled.update(41, 30);
+    assert!(!scrolled.follow_tail);
+    assert_eq!(
+      scrolled.scroll, 11,
+      "clamped to the new last page, still paused"
+    );
+
     // A single wrapped line taller than the page is still traversed row by row.
     state.update(30, 10);
     assert!(state.follow_tail);
@@ -1676,12 +1716,12 @@ mod tests {
       state.lines,
       vec![
         "── 01-mic ──".to_string(),
-        "14:05:09  01·S1".to_string(),
+        "14:05:09 01·S1".to_string(),
         "first".to_string(),
-        "14:05:10  01·Ada Q".to_string(),
+        "14:05:10 01·Ada Q".to_string(),
         "second".to_string(),
         "── 02-out ──".to_string(),
-        "14:05:09  02·U".to_string(),
+        "14:05:09 02·U".to_string(),
         "third".to_string(),
       ]
     );
