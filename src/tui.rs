@@ -1,5 +1,6 @@
 use crate::pulse::{Device, Pulse, VIRTUAL_SINK_NAME, VirtualSink};
 use crate::recorder::{Recorder, RecorderOptions, TrackInfo, TrackState};
+use crate::transcript::{TranscriptEntry, read_transcript};
 use crate::vad::VadConfig;
 use anyhow::{Context, Result};
 use chrono::Local;
@@ -7,7 +8,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 use signal_hook::SigId;
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
@@ -21,13 +22,138 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 enum Mode {
   Picker,
   Recording(Recorder),
+  Review(ReviewState),
 }
+
+/// Fallback review page size until the first render measures the pane.
+const REVIEW_PAGE_FALLBACK: usize = 10;
 
 struct RecordingSnapshot {
   elapsed: Duration,
   session_dir: PathBuf,
   tracks: Vec<TrackInfo>,
   live_split: bool,
+  transcript_available: bool,
+  transcript: Vec<TranscriptEntry>,
+  transcript_dropped: u64,
+  transcript_problem: Option<String>,
+}
+
+/// Post-stop transcript review screen state: the transcript file read once, grouped
+/// per-track display lines, and a scroll position in display rows.
+struct ReviewState {
+  session_dir: PathBuf,
+  transcript_file: PathBuf,
+  tracks: Vec<String>,
+  lines: Vec<String>,
+  entries: usize,
+  scroll: usize,
+  page: usize,
+  dropped: u64,
+  problem: Option<String>,
+  read_error: Option<String>,
+  stop_message: String,
+}
+
+impl ReviewState {
+  fn new(
+    session_dir: PathBuf,
+    transcript_file: PathBuf,
+    tracks: Vec<String>,
+    dropped: u64,
+    problem: Option<String>,
+    stop_message: String,
+  ) -> Self {
+    let (entries, read_error) = match read_transcript(&transcript_file) {
+      Ok(entries) => (entries, None),
+      Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+    };
+    let count = entries.len();
+    let lines = build_review_lines(&tracks, &entries);
+    Self {
+      session_dir,
+      transcript_file,
+      tracks,
+      lines,
+      entries: count,
+      scroll: 0,
+      page: REVIEW_PAGE_FALLBACK,
+      dropped,
+      problem,
+      read_error,
+      stop_message,
+    }
+  }
+
+  fn max_scroll(&self) -> usize {
+    self.lines.len().saturating_sub(1)
+  }
+
+  fn clamp_scroll(&mut self) {
+    self.scroll = self.scroll.min(self.max_scroll());
+  }
+
+  fn scroll_by(&mut self, delta: isize) {
+    let next = self.scroll as isize + delta;
+    self.scroll = next.clamp(0, self.max_scroll() as isize) as usize;
+  }
+
+  fn scroll_to_end(&mut self) {
+    self.scroll = self.max_scroll();
+  }
+}
+
+/// Short track qualifier taken from the index-prefixed track id (`01-mic` -> `01`).
+fn track_qualifier(track_id: &str) -> &str {
+  match track_id.find('-') {
+    Some(index) => &track_id[..index],
+    None => track_id,
+  }
+}
+
+fn format_clock(ms: u64) -> String {
+  let hours = ms / 3_600_000;
+  let minutes = (ms / 60_000) % 60;
+  let seconds = (ms / 1_000) % 60;
+  format!("{hours:02}:{minutes:02}:{seconds:02}")
+}
+
+/// One transcript line: `00:01:02  01·Ada Q  text` (enrolled name when matched).
+fn transcript_line(entry: &TranscriptEntry) -> String {
+  format!(
+    "{}  {}·{}  {}",
+    format_clock(entry.start_ms),
+    track_qualifier(&entry.track_id),
+    entry.display_name(),
+    entry.text
+  )
+}
+
+/// Review lines grouped per track, in track order, each entry in session time order.
+fn build_review_lines(tracks: &[String], entries: &[TranscriptEntry]) -> Vec<String> {
+  let mut lines = Vec::new();
+  for track in tracks {
+    lines.push(format!("── {track} ──"));
+    let mut shown = 0usize;
+    for entry in entries.iter().filter(|entry| &entry.track_id == track) {
+      lines.push(transcript_line(entry));
+      shown += 1;
+    }
+    if shown == 0 {
+      lines.push("  (no transcript lines)".to_string());
+    }
+  }
+  lines
+}
+
+/// Dropped-line and problem warning shared by the live pane and the review screen.
+fn transcript_warning(dropped: u64, problem: Option<&str>) -> Option<String> {
+  match (dropped, problem) {
+    (0, None) => None,
+    (0, Some(problem)) => Some(format!("transcript: {problem}")),
+    (dropped, None) => Some(format!("{dropped} transcript lines dropped")),
+    (dropped, Some(problem)) => Some(format!("{dropped} transcript lines dropped: {problem}")),
+  }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,7 +313,7 @@ impl App {
   fn recorder_options(&self) -> RecorderOptions {
     RecorderOptions {
       live_split: self.live_split,
-      speaker_model_path: None,
+      ..RecorderOptions::default()
     }
   }
 
@@ -215,20 +341,63 @@ impl App {
     }
   }
 
+  /// Stops the recorder, then opens the transcript review screen for that session.
   fn stop_recording(&mut self) {
     let previous = std::mem::replace(&mut self.mode, Mode::Picker);
-    if let Mode::Recording(mut recorder) = previous {
-      let session_dir = recorder.session_dir().display().to_string();
-      let warning = recorder.warning().map(str::to_string);
-      let mut message = match recorder.stop() {
-        Ok(()) => format!("Recording saved to {session_dir}"),
-        Err(error) => format!("Stopped with errors ({session_dir}): {error:#}"),
-      };
-      if let Some(warning) = warning {
-        message.push_str(&format!(" · {warning}"));
-      }
-      self.message = Some(message);
+    let Mode::Recording(mut recorder) = previous else {
+      return;
+    };
+    let session_dir = recorder.session_dir().to_path_buf();
+    let warning = recorder.warning().map(str::to_string);
+    let tracks: Vec<String> = recorder
+      .tracks()
+      .iter()
+      .map(|track| track.id.clone())
+      .collect();
+    let transcript_file = recorder.transcript_path();
+    let transcription_on = recorder.transcription_enabled();
+    let mut message = match recorder.stop() {
+      Ok(()) => format!("Recording saved to {}", session_dir.display()),
+      Err(error) => format!("Stopped with errors ({}): {error:#}", session_dir.display()),
+    };
+    if let Some(warning) = warning {
+      message.push_str(&format!(" · {warning}"));
     }
+    let summary = recorder.transcript_summary();
+    let (dropped, problem) = match summary {
+      Some(summary) => (summary.dropped, summary.problem.clone()),
+      None if transcription_on => (0, None),
+      None => (
+        0,
+        Some("transcription was off for this session".to_string()),
+      ),
+    };
+    self.message = Some(message.clone());
+    self.mode = Mode::Review(ReviewState::new(
+      session_dir,
+      transcript_file,
+      tracks,
+      dropped,
+      problem,
+      message,
+    ));
+  }
+
+  /// Leaves review and returns to the picker.
+  /// Test seam: current review scroll position (`None` outside review mode).
+  #[cfg(test)]
+  fn mode_scroll(&self) -> Option<usize> {
+    match &self.mode {
+      Mode::Review(state) => Some(state.scroll),
+      _ => None,
+    }
+  }
+
+  fn leave_review(&mut self) {
+    if let Mode::Review(state) = &self.mode {
+      self.message = Some(state.stop_message.clone());
+    }
+    self.mode = Mode::Picker;
   }
 
   fn handle_key(&mut self, key: KeyEvent) -> Result<()> {
@@ -238,12 +407,38 @@ impl App {
     let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
       && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'));
 
+    if matches!(self.mode, Mode::Review(_)) {
+      if ctrl_c || matches!(key.code, KeyCode::Char('q')) {
+        self.mode = Mode::Picker;
+        self.should_quit = true;
+        return Ok(());
+      }
+      if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+        self.leave_review();
+        return Ok(());
+      }
+      if let Mode::Review(state) = &mut self.mode {
+        match key.code {
+          KeyCode::Up => state.scroll_by(-1),
+          KeyCode::Down => state.scroll_by(1),
+          KeyCode::PageUp => state.scroll_by(-(state.page.max(1) as isize)),
+          KeyCode::PageDown => state.scroll_by(state.page.max(1) as isize),
+          KeyCode::Home => state.scroll = 0,
+          KeyCode::End => state.scroll_to_end(),
+          _ => {}
+        }
+      }
+      return Ok(());
+    }
+
     match &self.mode {
+      Mode::Review(_) => {}
       Mode::Recording(_) => {
         if ctrl_c || matches!(key.code, KeyCode::Char('q')) {
           self.stop_recording();
           self.should_quit = true;
         } else if matches!(key.code, KeyCode::Char('s') | KeyCode::Enter) {
+          // Stop, then review the transcript of the session that just ended.
           self.stop_recording();
         }
       }
@@ -444,9 +639,14 @@ impl App {
     ]);
     frame.render_widget(Paragraph::new(header), header_area);
     let live_label = if snapshot.live_split { "on" } else { "off" };
+    let transcript_label = if snapshot.transcript_available {
+      "on"
+    } else {
+      "off"
+    };
     frame.render_widget(
       Paragraph::new(format!(
-        "Sources locked — stopping finalizes chunks · Live speaker splitting: {live_label}"
+        "Sources locked — stopping finalizes chunks · Live speaker splitting: {live_label} ·          Transcript: {transcript_label}"
       ))
       .style(Style::default().fg(Color::DarkGray)),
       info_area,
@@ -496,8 +696,41 @@ impl App {
     if lines.is_empty() {
       lines.push(Line::from("No active tracks"));
     }
-    let tracks = Paragraph::new(lines).block(Block::bordered().title("Tracks (locked)"));
-    frame.render_widget(tracks, main_area);
+    let tracks_height =
+      (snapshot.tracks.len() as u16 + 2).clamp(4, main_area.height.saturating_sub(4).max(4));
+    let [tracks_area, transcript_area] =
+      Layout::vertical([Constraint::Length(tracks_height), Constraint::Min(3)]).areas(main_area);
+    frame.render_widget(
+      Paragraph::new(lines).block(Block::bordered().title("Tracks (locked)")),
+      tracks_area,
+    );
+
+    let mut transcript_lines: Vec<Line> = Vec::new();
+    if let Some(warning) = transcript_warning(
+      snapshot.transcript_dropped,
+      snapshot.transcript_problem.as_deref(),
+    ) {
+      transcript_lines.push(Line::from(Span::styled(
+        format!("! {warning}"),
+        Style::default().fg(Color::Red),
+      )));
+    }
+    if !snapshot.transcript_available {
+      transcript_lines.push(Line::from(Span::styled(
+        "Transcription off: needs live speaker splitting and the pinned parakeet-ultra model",
+        Style::default().fg(Color::DarkGray),
+      )));
+    }
+    let visible = transcript_area.height.saturating_sub(2) as usize;
+    let budget = visible.saturating_sub(transcript_lines.len()).max(1);
+    let start = snapshot.transcript.len().saturating_sub(budget);
+    for entry in &snapshot.transcript[start..] {
+      transcript_lines.push(Line::from(transcript_line(entry)));
+    }
+    frame.render_widget(
+      Paragraph::new(transcript_lines).block(Block::bordered().title("Transcript")),
+      transcript_area,
+    );
 
     if let Some(message) = &self.message {
       frame.render_widget(
@@ -506,26 +739,105 @@ impl App {
       );
     }
     frame.render_widget(
-      Paragraph::new("s / Enter stop & return to picker   ·   q stop & quit")
+      Paragraph::new("s / Enter stop & review transcript   ·   q stop & quit")
         .style(Style::default().fg(Color::DarkGray)),
       footer_area,
     );
   }
 
   fn render(&mut self, frame: &mut Frame) {
+    if matches!(self.mode, Mode::Review(_)) {
+      self.render_review(frame);
+      return;
+    }
     let snapshot = match &self.mode {
-      Mode::Picker => None,
-      Mode::Recording(recorder) => Some(RecordingSnapshot {
-        elapsed: recorder.elapsed(),
-        session_dir: recorder.session_dir().to_path_buf(),
-        tracks: recorder.tracks().to_vec(),
-        live_split: recorder.live_split_enabled(),
-      }),
+      Mode::Picker | Mode::Review(_) => None,
+      Mode::Recording(recorder) => {
+        let shared = recorder.transcript_shared();
+        Some(RecordingSnapshot {
+          elapsed: recorder.elapsed(),
+          session_dir: recorder.session_dir().to_path_buf(),
+          tracks: recorder.tracks().to_vec(),
+          live_split: recorder.live_split_enabled(),
+          transcript_available: recorder.transcription_enabled(),
+          transcript: shared
+            .as_ref()
+            .map(|shared| shared.snapshot())
+            .unwrap_or_default(),
+          transcript_dropped: shared.as_ref().map(|shared| shared.dropped()).unwrap_or(0),
+          transcript_problem: shared.as_ref().and_then(|shared| shared.problem()),
+        })
+      }
     };
     match snapshot {
       None => self.render_picker(frame),
       Some(snapshot) => self.render_recording(frame, &snapshot),
     }
+  }
+
+  fn render_review(&mut self, frame: &mut Frame) {
+    let [header_area, info_area, main_area, message_area, footer_area] = Layout::vertical([
+      Constraint::Length(1),
+      Constraint::Length(1),
+      Constraint::Min(3),
+      Constraint::Length(1),
+      Constraint::Length(1),
+    ])
+    .areas(frame.area());
+    let message = self.message.clone();
+    if let Mode::Review(state) = &mut self.mode {
+      state.page = (main_area.height as usize).saturating_sub(2).max(1);
+      state.clamp_scroll();
+      let header = Line::from(vec![
+        Span::styled(
+          "TRANSCRIPT REVIEW",
+          Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(format!("  → {}", state.session_dir.display())),
+      ]);
+      frame.render_widget(Paragraph::new(header), header_area);
+      let mut info = vec![Span::raw(format!(
+        "{} transcript lines · {} track(s) · {}",
+        state.entries,
+        state.tracks.len(),
+        state.transcript_file.display()
+      ))];
+      if let Some(warning) = transcript_warning(state.dropped, state.problem.as_deref()) {
+        info.push(Span::styled(
+          format!("  ! {warning}"),
+          Style::default().fg(Color::Red),
+        ));
+      }
+      if let Some(error) = &state.read_error {
+        info.push(Span::styled(
+          format!("  ! {error}"),
+          Style::default().fg(Color::Red),
+        ));
+      }
+      frame.render_widget(
+        Paragraph::new(Line::from(info)).style(Style::default().fg(Color::DarkGray)),
+        info_area,
+      );
+      let lines: Vec<Line> = state.lines.iter().cloned().map(Line::from).collect();
+      let paragraph = Paragraph::new(lines)
+        .block(Block::bordered().title("Transcript (per track)"))
+        .wrap(Wrap { trim: true })
+        .scroll((state.scroll as u16, 0));
+      frame.render_widget(paragraph, main_area);
+    }
+    if let Some(message) = message {
+      frame.render_widget(
+        Paragraph::new(message).style(Style::default().fg(Color::Yellow)),
+        message_area,
+      );
+    }
+    frame.render_widget(
+      Paragraph::new("↑/↓ PgUp/PgDn scroll · Enter/Esc back to picker · q quit")
+        .style(Style::default().fg(Color::DarkGray)),
+      footer_area,
+    );
   }
 
   fn run_session(&mut self, terminal: &mut DefaultTerminal, shutdown: &AtomicBool) -> Result<()> {
@@ -637,6 +949,7 @@ fn format_bytes(bytes: u64) -> String {
 mod tests {
   use super::*;
   use anyhow::anyhow;
+  use std::path::Path;
   use std::sync::{Arc, Mutex};
 
   fn fake_pulse() -> (Pulse, Arc<Mutex<Vec<Vec<String>>>>) {
@@ -754,6 +1067,212 @@ mod tests {
     assert_eq!(format_bytes(1024), "1.0 KiB");
     let _ = std::fs::remove_dir_all(test_notes_root());
   }
+  fn entry(
+    track_id: &str,
+    start_ms: u64,
+    speaker: &str,
+    name: Option<&str>,
+    text: &str,
+  ) -> TranscriptEntry {
+    TranscriptEntry {
+      track_id: track_id.to_string(),
+      file: format!("{track_id}/interventions/000001_{speaker}_{start_ms:09}ms.wav"),
+      speaker: speaker.to_string(),
+      speaker_id: name.map(|_| "spk_0001".to_string()),
+      speaker_name: name.map(str::to_string),
+      speaker_score: name.map(|_| 0.91),
+      start_ms,
+      duration_ms: 1_000,
+      lang: Some("en".to_string()),
+      lang_prob: Some(0.9),
+      text: text.to_string(),
+    }
+  }
+
+  fn transcript_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+      "dnotetaker-tui-{}-{}-{tag}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_nanos())
+        .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+  }
+
+  fn write_transcript(dir: &Path, entries: &[TranscriptEntry]) -> PathBuf {
+    let path = dir.join("transcript.jsonl");
+    let mut writer = crate::transcript::TranscriptWriter::new(&path);
+    for entry in entries {
+      writer.append(entry).unwrap();
+    }
+    writer.sync_to_disk().unwrap();
+    path
+  }
+
+  fn review_state(dir: &Path, tracks: &[&str], entries: &[TranscriptEntry]) -> ReviewState {
+    ReviewState::new(
+      dir.to_path_buf(),
+      write_transcript(dir, entries),
+      tracks.iter().map(|track| track.to_string()).collect(),
+      0,
+      None,
+      "Recording saved".to_string(),
+    )
+  }
+
+  #[test]
+  fn review_groups_lines_per_track_with_track_qualified_labels() {
+    let dir = transcript_dir("review-lines");
+    let state = review_state(
+      &dir,
+      &["01-mic", "02-out"],
+      &[
+        entry("01-mic", 0, "S1", None, "first"),
+        entry("01-mic", 1_200, "S2", Some("Ada Q"), "second"),
+        entry("02-out", 600, "U", None, "third"),
+      ],
+    );
+    assert_eq!(state.entries, 3);
+    assert_eq!(
+      state.lines,
+      vec![
+        "── 01-mic ──".to_string(),
+        "00:00:00  01·S1  first".to_string(),
+        "00:00:01  01·Ada Q  second".to_string(),
+        "── 02-out ──".to_string(),
+        "00:00:00  02·U  third".to_string(),
+      ]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+  }
+
+  #[test]
+  fn review_shows_placeholders_and_tolerates_missing_or_corrupt_files() {
+    let dir = transcript_dir("review-empty");
+    let state = ReviewState::new(
+      dir.clone(),
+      dir.join("transcript.jsonl"),
+      vec!["01-mic".to_string(), "02-out".to_string()],
+      0,
+      None,
+      "Recording saved".to_string(),
+    );
+    assert_eq!(state.entries, 0);
+    assert!(state.read_error.is_none(), "a missing file is not an error");
+    assert_eq!(
+      state.lines,
+      vec![
+        "── 01-mic ──".to_string(),
+        "  (no transcript lines)".to_string(),
+        "── 02-out ──".to_string(),
+        "  (no transcript lines)".to_string(),
+      ]
+    );
+
+    std::fs::write(dir.join("broken.jsonl"), "not json\n{oops\n").unwrap();
+    let broken = ReviewState::new(
+      dir.clone(),
+      dir.join("broken.jsonl"),
+      vec!["01-mic".to_string()],
+      0,
+      None,
+      "Recording saved".to_string(),
+    );
+    assert_eq!(broken.entries, 0);
+    assert!(
+      broken
+        .read_error
+        .as_deref()
+        .unwrap_or("")
+        .contains("corrupt"),
+      "{:?}",
+      broken.read_error
+    );
+    let _ = std::fs::remove_dir_all(dir);
+  }
+
+  #[test]
+  fn review_scrolls_within_the_transcript() {
+    let dir = transcript_dir("review-scroll");
+    let entries: Vec<TranscriptEntry> = (0..40)
+      .map(|index| entry("01-mic", index as u64 * 1_000, "S1", None, "line"))
+      .collect();
+    let mut state = review_state(&dir, &["01-mic"], &entries);
+    state.page = 10;
+    assert_eq!(state.lines.len(), 41);
+    state.scroll_by(100);
+    assert_eq!(state.scroll, 40, "clamped to the last line");
+    state.scroll_by(-(state.page as isize));
+    assert_eq!(state.scroll, 30);
+    state.scroll = 5;
+    state.scroll_by(-100);
+    assert_eq!(state.scroll, 0);
+    state.scroll_to_end();
+    assert_eq!(state.scroll, 40);
+    let _ = std::fs::remove_dir_all(dir);
+  }
+
+  #[test]
+  fn review_keys_scroll_then_return_to_picker_or_quit() {
+    let (pulse, _calls) = fake_pulse();
+    let mut app = App::with_pulse(pulse, test_notes_root()).unwrap();
+    let dir = transcript_dir("review-keys");
+    let entries: Vec<TranscriptEntry> = (0..40)
+      .map(|index| entry("01-mic", index as u64 * 1_000, "S1", None, "line"))
+      .collect();
+    let mut state = review_state(&dir, &["01-mic"], &entries);
+    state.page = 10;
+    app.mode = Mode::Review(state);
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    app.handle_key(press(KeyCode::Down)).unwrap();
+    assert_eq!(app.mode_scroll(), Some(1));
+    app.handle_key(press(KeyCode::PageDown)).unwrap();
+    assert_eq!(app.mode_scroll(), Some(11));
+    app.handle_key(press(KeyCode::PageUp)).unwrap();
+    assert_eq!(app.mode_scroll(), Some(1));
+    app.handle_key(press(KeyCode::End)).unwrap();
+    assert_eq!(app.mode_scroll(), Some(40));
+    app.handle_key(press(KeyCode::Home)).unwrap();
+    assert_eq!(app.mode_scroll(), Some(0));
+    assert!(!app.should_quit);
+
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert!(matches!(app.mode, Mode::Picker));
+    assert!(
+      app
+        .message
+        .as_deref()
+        .unwrap_or("")
+        .contains("Recording saved"),
+      "{:?}",
+      app.message
+    );
+    assert!(!app.should_quit);
+
+    app.mode = Mode::Review(review_state(&dir, &["01-mic"], &entries));
+    app.handle_key(press(KeyCode::Char('q'))).unwrap();
+    assert!(app.should_quit);
+    assert!(matches!(app.mode, Mode::Picker));
+    let _ = std::fs::remove_dir_all(dir);
+  }
+
+  #[test]
+  fn transcript_warning_surfaces_dropped_lines() {
+    assert_eq!(transcript_warning(0, None), None);
+    let warning = transcript_warning(3, Some("transcript queue byte cap reached")).unwrap();
+    assert!(warning.contains("3 transcript lines dropped"), "{warning}");
+    assert!(warning.contains("byte cap"), "{warning}");
+    let only_problem = transcript_warning(0, Some("transcription disabled")).unwrap();
+    assert!(
+      only_problem.contains("transcription disabled"),
+      "{only_problem}"
+    );
+  }
+
   #[test]
   fn termination_signals_set_shutdown_flag() {
     fn wait_for_flag(flag: &AtomicBool) -> bool {

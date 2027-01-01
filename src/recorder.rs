@@ -1,9 +1,12 @@
 use crate::diarization::{
-  DiarEvent, DiarizationConfig, LiveSplitter, SherpaSpeakerEmbedder, SpeakerEmbedder,
+  DiarEvent, DiarizationConfig, LiveSplitter, SherpaSpeakerEmbedder, SpeakerEmbedder, TurnSink,
   default_model_path,
 };
 use crate::pulse::{Device, SampleSpec};
 use crate::session::{ChunkManifest, ManifestStore};
+use crate::speakers::{STORE_JSON, SpeakerStore, store_dir_from_env};
+use crate::transcribe::ModelOverrides;
+use crate::transcript::{TranscriptShared, TranscriptSummary, TranscriptWorker, transcript_path};
 use crate::vad::{
   GateDecision, GateFrame, SpeechDetector, VadConfig, VadGate, WebrtcVad, rms_level,
 };
@@ -185,14 +188,23 @@ struct Worker {
 #[derive(Debug, Clone)]
 pub struct RecorderOptions {
   pub live_split: bool,
+  /// ASR of finalized speaker turns into `transcript.jsonl`; requires live splitting.
+  pub transcription: bool,
   pub speaker_model_path: Option<PathBuf>,
+  /// Directory holding the pinned ASR GGUFs (default `models`).
+  pub asr_model_dir: Option<PathBuf>,
+  /// Read-only STT-TTS speaker store directory (default `./speakers`, env override).
+  pub speaker_store_dir: Option<PathBuf>,
 }
 
 impl Default for RecorderOptions {
   fn default() -> Self {
     Self {
       live_split: true,
+      transcription: true,
       speaker_model_path: None,
+      asr_model_dir: None,
+      speaker_store_dir: None,
     }
   }
 }
@@ -207,6 +219,11 @@ pub struct Recorder {
   stopped: bool,
   live_split_enabled: bool,
   warning: Option<String>,
+  notes: Vec<String>,
+  transcript: Option<TranscriptWorker>,
+  transcript_shared: Option<Arc<TranscriptShared>>,
+  transcript_summary: Option<TranscriptSummary>,
+  speaker_store_sha256: Option<String>,
 }
 
 impl Recorder {
@@ -241,7 +258,7 @@ impl Recorder {
       Local::now(),
       RecorderOptions {
         live_split,
-        speaker_model_path: None,
+        ..RecorderOptions::default()
       },
     )
   }
@@ -279,6 +296,22 @@ impl Recorder {
 
     let (embedder, warning) = init_live_embedder(&options);
     let live_split_enabled = embedder.is_some();
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(text) = warning.as_ref() {
+      notes.push(text.clone());
+    }
+    let speaker_store = match embedder.as_ref() {
+      Some(embedder) => load_speaker_store(&options, embedder.dim(), &mut notes),
+      None => None,
+    };
+    let speaker_store_sha256 = speaker_store
+      .as_ref()
+      .map(|store| store.speakers_json_sha256.clone());
+    let model_dir = options
+      .asr_model_dir
+      .clone()
+      .unwrap_or_else(|| PathBuf::from("models"));
+    let overrides = ModelOverrides::from_env();
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let mut spawned_children = Vec::with_capacity(devices.len());
@@ -295,6 +328,23 @@ impl Recorder {
         }
       }
     }
+
+    let mut transcript =
+      match transcript_decision(&options, live_split_enabled, &model_dir, &overrides) {
+        Some(reason) => {
+          notes.push(format!("transcript off: {reason}"));
+          None
+        }
+        None => {
+          let factory_dir = model_dir.clone();
+          let factory_overrides = overrides.clone();
+          let worker = TranscriptWorker::start(manifest.dir(), track_ids.clone(), move || {
+            crate::transcript::real_transcriber(&factory_dir, &factory_overrides)
+          });
+          Some(worker)
+        }
+      };
+    let transcript_shared = transcript.as_ref().map(TranscriptWorker::shared);
 
     let mut workers: Vec<Worker> = Vec::with_capacity(devices.len());
     let mut tracks: Vec<TrackInfo> = Vec::with_capacity(devices.len());
@@ -313,6 +363,9 @@ impl Recorder {
         let _ = child.wait();
         cleanup_workers(&mut workers, &stop_flag);
         cleanup_diarizers(&mut diarizers);
+        if let Some(worker) = transcript.take() {
+          worker.shutdown();
+        }
         if !had_started_workers {
           let _ = fs::remove_dir_all(manifest.dir());
         }
@@ -330,6 +383,10 @@ impl Recorder {
       });
 
       let diarizer_sender = if let Some(embedder) = embedder.as_ref() {
+        let turn_sink = transcript
+          .as_ref()
+          .and_then(TranscriptWorker::queue)
+          .map(|queue| Arc::new(queue) as Arc<dyn TurnSink>);
         match spawn_diarizer(
           spec,
           vad_config.frame_ms,
@@ -338,6 +395,8 @@ impl Recorder {
           track_index,
           track_id.clone(),
           shared.clone(),
+          turn_sink,
+          speaker_store.clone(),
         ) {
           Ok((sender, handle)) => {
             diarizers.push(handle);
@@ -348,6 +407,9 @@ impl Recorder {
             stop_flag.store(true, Ordering::SeqCst);
             cleanup_workers(&mut workers, &stop_flag);
             cleanup_diarizers(&mut diarizers);
+            if let Some(worker) = transcript.take() {
+              worker.shutdown();
+            }
             if !had_started_workers {
               let _ = fs::remove_dir_all(manifest.dir());
             }
@@ -395,6 +457,9 @@ impl Recorder {
           stop_flag.store(true, Ordering::SeqCst);
           cleanup_workers(&mut workers, &stop_flag);
           cleanup_diarizers(&mut diarizers);
+          if let Some(worker) = transcript.take() {
+            worker.shutdown();
+          }
           if !had_started_workers {
             let _ = fs::remove_dir_all(manifest.dir());
           }
@@ -413,6 +478,11 @@ impl Recorder {
       stopped: false,
       live_split_enabled,
       warning,
+      notes,
+      transcript,
+      transcript_shared,
+      transcript_summary: None,
+      speaker_store_sha256,
     })
   }
 
@@ -438,6 +508,38 @@ impl Recorder {
 
   pub fn warning(&self) -> Option<&str> {
     self.warning.as_deref()
+  }
+
+  /// Start-time status lines: live splitting, speaker store hash, transcript status.
+  pub fn notes(&self) -> &[String] {
+    &self.notes
+  }
+
+  /// True only while the transcript worker is actually able to produce lines: a worker
+  /// whose model failed to load marks itself unavailable for the rest of the session.
+  pub fn transcription_enabled(&self) -> bool {
+    self
+      .transcript_shared
+      .as_ref()
+      .is_some_and(|shared| shared.available())
+  }
+
+  pub fn transcript_shared(&self) -> Option<Arc<TranscriptShared>> {
+    self.transcript_shared.clone()
+  }
+
+  pub fn transcript_path(&self) -> PathBuf {
+    transcript_path(self.manifest.dir())
+  }
+
+  /// Set once `stop` has shut the transcript worker down.
+  pub fn transcript_summary(&self) -> Option<&TranscriptSummary> {
+    self.transcript_summary.as_ref()
+  }
+
+  /// `speakers.json` hash of the loaded store, so a stale copy is visible at start.
+  pub fn speaker_store_sha256(&self) -> Option<&str> {
+    self.speaker_store_sha256.as_deref()
   }
 
   pub fn stop(&mut self) -> Result<()> {
@@ -475,6 +577,12 @@ impl Recorder {
         first_error.get_or_insert_with(|| anyhow!("diarizer thread panicked"));
       }
     }
+    // Transcript last: the diarizers have dropped their turn-queue senders, so the
+    // worker drains what it was given and syncs transcript.jsonl. Transcript problems
+    // are warnings, they never fail a stop.
+    if let Some(worker) = self.transcript.take() {
+      self.transcript_summary = Some(worker.shutdown());
+    }
     if let Err(error) = self.manifest.flush() {
       first_error.get_or_insert(error);
     }
@@ -491,7 +599,7 @@ impl Drop for Recorder {
   }
 }
 
-fn panic_message(payload: Box<dyn Any + Send>) -> String {
+pub(crate) fn panic_message(payload: Box<dyn Any + Send>) -> String {
   if let Some(message) = payload.downcast_ref::<&str>() {
     (*message).to_string()
   } else if let Some(message) = payload.downcast_ref::<String>() {
@@ -564,6 +672,62 @@ fn init_live_embedder(
   }
 }
 
+/// Loads the read-only STT-TTS speaker store used to name matched turns. A missing or
+/// broken store only disables names: local `S1..Sn` labels and raw audio are unaffected.
+fn load_speaker_store(
+  options: &RecorderOptions,
+  dim: usize,
+  notes: &mut Vec<String>,
+) -> Option<Arc<SpeakerStore>> {
+  let dir = options
+    .speaker_store_dir
+    .clone()
+    .unwrap_or_else(store_dir_from_env);
+  if !dir.join(STORE_JSON).is_file() {
+    notes.push(format!(
+      "speaker names off: no {} in {}",
+      STORE_JSON,
+      dir.display()
+    ));
+    return None;
+  }
+  match SpeakerStore::load(&dir, dim) {
+    Ok(store) => {
+      notes.push(format!(
+        "speaker names from {} ({} profiles, speakers.json sha256 {}, prototypes.npz          sha256 {})",
+        dir.display(),
+        store.profiles.len(),
+        store.speakers_json_sha256,
+        store.prototypes_npz_sha256
+      ));
+      Some(Arc::new(store))
+    }
+    Err(error) => {
+      notes.push(format!("speaker names off: {error:#}"));
+      None
+    }
+  }
+}
+
+/// Decides whether this session gets a transcript worker; `Some(reason)` explains why
+/// not. Raw capture is never affected by this decision.
+fn transcript_decision(
+  options: &RecorderOptions,
+  live_split_enabled: bool,
+  model_dir: &Path,
+  overrides: &ModelOverrides,
+) -> Option<String> {
+  if !options.transcription {
+    return Some("transcription is disabled in the recorder options".to_string());
+  }
+  if !live_split_enabled {
+    return Some(
+      "live speaker splitting is off, so there are no speaker turns to transcribe".to_string(),
+    );
+  }
+  crate::transcript::availability_reason(model_dir, overrides)
+}
+
 fn diarizer_queue_capacity(spec: &SampleSpec, frame_ms: u32) -> usize {
   let frame_bytes = spec
     .frames_for_ms(frame_ms)
@@ -583,6 +747,8 @@ fn spawn_diarizer(
   track_index: usize,
   track_id: String,
   shared: Arc<TrackShared>,
+  turn_sink: Option<Arc<dyn TurnSink>>,
+  speaker_store: Option<Arc<SpeakerStore>>,
 ) -> Result<(SyncSender<DiarEvent>, JoinHandle<()>)> {
   let capacity = diarizer_queue_capacity(&spec, frame_ms);
   let (sender, receiver) = sync_channel::<DiarEvent>(capacity);
@@ -602,6 +768,12 @@ fn spawn_diarizer(
           shared_for_run.clone(),
           DiarizationConfig::default(),
         );
+        if let Some(sink) = turn_sink {
+          splitter = splitter.with_turn_sink(sink);
+        }
+        if let Some(store) = speaker_store {
+          splitter = splitter.with_speaker_store(store);
+        }
         run_diarizer(receiver, &mut splitter, &shared_for_run)
       }));
       match outcome {
@@ -1105,6 +1277,8 @@ mod tests {
   use super::*;
   use crate::pulse::{DeviceKind, SampleFormat};
   use crate::session::ManifestStore;
+  use crate::transcribe::{Transcribed, Transcriber};
+  use crate::transcript;
   use crate::vad::{SpeechDetector, VadConfig, rms_dbfs};
   use chrono::{Local, TimeZone};
   use std::fs;
@@ -1727,6 +1901,7 @@ mod tests {
     let options = RecorderOptions {
       live_split: true,
       speaker_model_path: Some(PathBuf::from("/nonexistent/speaker-model.onnx")),
+      ..RecorderOptions::default()
     };
     let (embedder, warning) = init_live_embedder(&options);
     assert!(embedder.is_none());
@@ -1734,7 +1909,7 @@ mod tests {
     assert!(warning.contains("disabled"), "warning={warning}");
     let options = RecorderOptions {
       live_split: false,
-      speaker_model_path: None,
+      ..RecorderOptions::default()
     };
     let (embedder, warning) = init_live_embedder(&options);
     assert!(embedder.is_none());
@@ -1755,6 +1930,10 @@ mod tests {
 
   struct ConstantEmbedder;
   impl SpeakerEmbedder for ConstantEmbedder {
+    fn dim(&self) -> usize {
+      3
+    }
+
     fn embed(&self, _samples_16k: &[f32]) -> Result<Vec<f32>> {
       Ok(vec![1.0, 0.0, 0.0])
     }
@@ -1779,6 +1958,8 @@ mod tests {
       0,
       track_id.clone(),
       shared.clone(),
+      None,
+      None,
     )
     .unwrap();
     let stop_flag = AtomicBool::new(true);
@@ -1809,6 +1990,127 @@ mod tests {
     let bytes = fs::read(&path).unwrap();
     assert_eq!(&bytes[0..4], b"RIFF");
     assert_eq!(bytes.len(), 44 + intervention.data_bytes as usize);
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  struct FixedTranscriber(&'static str);
+  impl Transcriber for FixedTranscriber {
+    fn transcribe(&mut self, _samples: &[f32]) -> Result<Transcribed> {
+      Ok(Transcribed {
+        text: self.0.to_string(),
+        language: Some("en".to_string()),
+        language_probability: Some(0.9),
+      })
+    }
+  }
+
+  #[test]
+  fn transcript_decision_requires_live_split_and_a_pinned_model() {
+    let root = temp_dir("transcript-decision");
+    let options = RecorderOptions::default();
+    let reason = transcript_decision(&options, false, &root, &ModelOverrides::default())
+      .expect("no turns without live splitting");
+    assert!(reason.contains("live speaker splitting is off"), "{reason}");
+
+    let opted_out = RecorderOptions {
+      transcription: false,
+      ..RecorderOptions::default()
+    };
+    let reason = transcript_decision(&opted_out, true, &root, &ModelOverrides::default())
+      .expect("explicit opt-out");
+    assert!(reason.contains("disabled"), "{reason}");
+
+    let missing = ModelOverrides {
+      asr: Some(root.join("absent.gguf")),
+      langid: None,
+    };
+    let reason = transcript_decision(&options, true, &root, &missing).expect("missing model");
+    assert!(reason.contains("absent.gguf"), "{reason}");
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn missing_speaker_store_only_disables_names() {
+    let root = temp_dir("store-missing");
+    let mut notes = Vec::new();
+    let options = RecorderOptions {
+      speaker_store_dir: Some(root.join("speakers")),
+      ..RecorderOptions::default()
+    };
+    assert!(load_speaker_store(&options, 3, &mut notes).is_none());
+    assert!(
+      notes.iter().any(|note| note.contains("speaker names off")),
+      "{notes:?}"
+    );
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn diarizer_turns_feed_the_transcript_worker() {
+    let root = temp_dir("worker-transcript");
+    let device = device("mic-source", "Camera Mono");
+    let vad = fast_config();
+    let manifest = Arc::new(
+      ManifestStore::create(&root, std::slice::from_ref(&device), started_time(), &vad).unwrap(),
+    );
+    let track_id = manifest.snapshot().tracks[0].id.clone();
+    let shared = Arc::new(TrackShared::new());
+    let worker = TranscriptWorker::start(manifest.dir(), vec![track_id.clone()], || {
+      Ok(Box::new(FixedTranscriber("hello transcript")) as Box<dyn Transcriber>)
+    });
+    let turn_sink = worker
+      .queue()
+      .map(|queue| Arc::new(queue) as Arc<dyn TurnSink>);
+    let (sender, handle) = spawn_diarizer(
+      spec_16k_mono(),
+      vad.frame_ms,
+      Arc::new(ConstantEmbedder),
+      manifest.clone(),
+      0,
+      track_id.clone(),
+      shared.clone(),
+      turn_sink,
+      None,
+    )
+    .unwrap();
+    let stop_flag = AtomicBool::new(true);
+    let mut pcm = Vec::new();
+    for _ in 0..20 {
+      pcm.extend_from_slice(&s16_frame(8192, 320));
+    }
+    run_track_worker_with_diarizer_for_test(
+      Cursor::new(pcm),
+      &spec_16k_mono(),
+      &manifest,
+      &shared,
+      &vad,
+      &stop_flag,
+      Some(sender),
+    )
+    .unwrap();
+    handle.join().unwrap();
+    let summary = worker.shutdown();
+    assert_eq!(summary.written, 1, "{summary:?}");
+    assert_eq!(summary.dropped, 0);
+    assert_eq!(summary.problem, None);
+    assert_eq!(summary.path, transcript_path(manifest.dir()));
+
+    let entries = transcript::read_transcript(&transcript_path(manifest.dir())).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].track_id, track_id);
+    assert_eq!(entries[0].speaker, "S1");
+    assert_eq!(entries[0].text, "hello transcript");
+    assert_eq!(entries[0].lang.as_deref(), Some("en"));
+    assert_eq!(
+      entries[0].file,
+      manifest.snapshot().tracks[0].interventions[0].file
+    );
+    assert!(entries[0].duration_ms > 0);
+
+    // Raw audio and interventions are untouched by the transcript path.
+    assert_eq!(manifest.snapshot().tracks[0].chunks.len(), 1);
+    assert!(manifest.snapshot().tracks[0].chunks[0].finalized);
+    assert_eq!(manifest.snapshot().tracks[0].interventions.len(), 1);
     fs::remove_dir_all(root).unwrap();
   }
 

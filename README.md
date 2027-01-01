@@ -19,7 +19,30 @@ manifest.
   `DNOTETAKER_SPEAKER_MODEL`. If missing, raw recording still works and live splitting
   is disabled with a warning. Download it with:
   `mkdir -p models && curl -L -o models/nemo_en_titanet_small.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_titanet_small.onnx`
-- `paplay` is needed only for the optional ignored live test.
+- ASR models for the live transcript (`transcribe-cpp` 0.6.0, CPU only), resolved in this
+  order: `DNOTETAKER_ASR_MODEL` / `DNOTETAKER_LANGID_MODEL`, then `models/<file>`, then the
+  local Hugging Face cache (`~/.cache/huggingface/hub/models--handy-computer--…`, also
+  `HF_HUB_CACHE`). Nothing is downloaded at runtime; if the ASR model cannot be resolved
+  the transcript is disabled with a warning and recording is unaffected.
+
+  | File | Size | sha256 |
+  |---|---|---|
+  | `parakeet-ultra-Q8_0.gguf` | 740,363,168 B | `007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59` |
+  | `lang-id-voxlingua107-ecapa-Q8_0.gguf` | 26,693,632 B | `063e6cb0af3d53085fc7d68356dfde5ecee2ffa7bc79855f7e4ff930081bfe3a` |
+
+  Size is always verified; the sha256 is computed once and cached in
+  `$XDG_CACHE_HOME/d-notetaker/model-checks` keyed by path + size + mtime, so a replaced
+  or edited file is re-hashed instead of trusted. Expect roughly 0.8 GiB resident while
+  transcription is on (the 740 MB GGUF plus the ASR runtime); the worker uses 4 inference
+  threads and the language-ID session 2, always below the capture threads in priority.
+- Optional read-only speaker-name store in `speakers/` (gitignored), copied from the
+  STT-TTS enrollment store: `speakers/speakers.json` + `speakers/prototypes.npz`. Refresh
+  it with `cp -a ../STT-TTS/speakers/. speakers/` after enrolling or retiring profiles;
+  override the directory with `DNOTETAKER_SPEAKER_STORE`. d-Notetaker never writes to it.
+  Loading validates the store (version, embedding dimension, `confirmed` status, declared
+  versus loaded prototype counts per profile, finite values) and logs the sha256 of both
+  `speakers.json` and `prototypes.npz`, so a stale or half-copied snapshot is visible.
+- `paplay` is needed only for the optional ignored live tests.
 - `pavucontrol` (optional) makes it easy to route a conference app's output to the
   virtual sink.
 - No `libpulse-dev` or native PulseAudio development headers are required.
@@ -62,8 +85,22 @@ and whether live splitting is on:
 
 | Key | Recording action |
 |---|---|
-| `s` / `Enter` | Stop and return to picker |
+| `s` / `Enter` | Stop, finalize, and open the transcript review screen |
 | `q` / `Ctrl-C` | Stop, finalize, and quit |
+
+While recording, a transcript pane under the track list shows the recognized turns of
+this session as they land (newest at the bottom, with a red warning line if any turn was
+dropped). After `s` / `Enter`, the review screen shows that session's transcript grouped
+per track, using track-qualified speaker labels (`01·S2`, or `01·Ada Q` when a name from
+the speaker store matched):
+
+| Key | Transcript review action |
+|---|---|
+| `↑` / `↓` | Scroll one line |
+| `PgUp` / `PgDn` | Scroll one page |
+| `Home` / `End` | Jump to start / end |
+| `Enter` / `Esc` | Back to the picker |
+| `q` / `Ctrl-C` | Quit |
 
 ### Routing call audio
 
@@ -87,16 +124,25 @@ notes/
     │   └── interventions/
     │       ├── 000001_S1_000001090ms.wav   # live speaker intervention
     │       └── 000002_S2_000003590ms.wav
-    └── 02-notetaker-virtual-sink/
-        ├── 000001_000000000ms.wav
-        └── interventions/
-            └── 000001_S1_000000040ms.wav
+    ├── 02-notetaker-virtual-sink/
+    │   ├── 000001_000000000ms.wav
+    │   └── interventions/
+    │       └── 000001_S1_000000040ms.wav
+    └── transcript.jsonl                      # one JSON object per recognized turn
 ```
 
 - Raw chunk names are `<sequence:06>_<start_ms:09>ms.wav`; intervention names are
   `<sequence:06>_<speaker>_<start_ms:09>ms.wav`; `start_ms` is the start offset in that
   track's captured timeline. Raw chunks are always written and kept as the mandatory
   safety backup even when interventions are produced.
+- `transcript.jsonl` sits in the session directory, is created on the first recognized
+  turn, and holds one JSON object per line: `track_id`, `file` (the intervention WAV),
+  `speaker` (`S1..Sn`/`U`), `speaker_id`/`speaker_name`/`speaker_score` (only when the
+  speaker store matched), `start_ms`, `duration_ms`, `lang`, `lang_prob`, `text`. Each
+  line is written in one buffer and `sync_all`ed as it is appended (and again on stop), so a
+  crash costs at most the line being written, even against power loss; a truncated final
+  line is skipped when reading, and a failed append is rolled back so the file can never
+  gain a corrupt mid-file line.
 - Collisions in the same second get a `-2`, `-3`, ... suffix.
 - `manifest.json` (schema version 3) records the app version, local and UTC start
   timestamps, VAD settings (`frame_ms`, `aggressiveness`, `pre_roll_ms`,
@@ -156,6 +202,27 @@ notes/
   without pauses inside a block are not detected (best effort). A model failure warning
   is shown while recording, appended to the stop message, and the picker checkbox shows
   `(model unavailable)` until a start succeeds with a working model.
+- **Live transcription:** with live speaker splitting on (default) and the pinned ASR
+  GGUF present, each finalized intervention WAV is queued by path + metadata (never PCM)
+  to one supervised `transcript` thread per session over a byte-bounded channel (8 MiB of
+  referenced audio, 256-message valve). The worker reads the finished WAV from disk,
+  downmixes/resamples it in memory to 16 kHz mono `f32` (capped at 20 minutes per turn),
+  identifies the language, and recognizes it with parakeet-ultra; results are appended to
+  `transcript.jsonl`. Raw workers never wait on ASR, queue overflow drops transcript
+  lines with a visible counter and warning (never audio), a missing model or store
+  disables only transcription/names, and a session with no recognizable speech writes no
+  transcript file. Pressing stop gives the worker up to 30 s for the turns already queued
+  and then drops and counts the rest, so the UI never waits on an unbounded ASR backlog
+  (raw audio is complete and synced before that point). Transcription is off whenever live splitting is off, because turns
+  come from the diarizer. Names come from the read-only STT-TTS store: the diarizer thread
+  compares a cluster's last ≤4 prototypes against the enrolled prototypes and labels a
+  turn with the enrolled name only at cosine ≥0.75. On the migrated store a centroid query
+  measures worst self-match 0.9181 / best cross-match 0.6244, and running the same
+  comparison the way production does (max over ≤4 prototypes) lifts the best cross score
+  to 0.6529, which the ignored `live_speakers` gate asserts stays ≥0.05 below the
+  threshold; otherwise the local `S1..Sn`/`U` label is kept and an unnamed enrolled profile
+  labels by its profile id. Duplicated sources (a mic plus the monitor it feeds) are transcribed
+  separately; duplicates are not collapsed.
 - **No conversion/compression:** files are uncompressed PCM WAV (or IEEE float WAV for
   `float32le`). Storage for a long call is roughly `rate × channels × bytes/sample ×
   duration`; check free space before multi-hour sessions.
@@ -167,9 +234,23 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build
+cargo run --release --example asr_link_probe   # sherpa-onnx + webrtc-vad + transcribe-cpp link gate
 cargo test --test live_pulse -- --ignored   # needs a working PulseAudio/PipeWire-Pulse session
+cargo test --test live_transcribe -- --ignored   # pinned GGUFs reproduce the EN/ES fixture text
+cargo test --test live_speakers -- --ignored     # real STT-TTS store: match and non-match scores
 DNOTETAKER_DIARIZATION_WAV=path/to/chunk.wav cargo test --test live_diarization -- --ignored
 ```
+
+`examples/asr_link_probe.rs` exists to keep the three native crates linked into one
+binary, which is where the sherpa-onnx / `webrtc-vad` / `transcribe-cpp` symbol clashes
+would reappear. It runs with defaults (pinned models, EN fixture, positional overrides
+allowed) and **asserts**: the VAD classifies the fixture as speech, parakeet reproduces
+the known English sentence, the language ID says `en`, and the TitaNet embedding of the
+same audio drifts by less than `1e-3` before and after the ASR model loads. Run it after
+any dependency change; `transcribe-cpp`, `sherpa-onnx`, `webrtc-vad` and `zip` are all
+pinned with `=` because a silent version move in one of them is what breaks the combined
+link. The pinned ASR fixtures live in `tests/fixtures/asr/` (synthetic TTS only, with a
+provenance manifest).
 
 Diarization tuning tools live in `tools/diarization/` (anonymized STT-TTS benchmark
 export, dry-run Rust runner, DER/boundary/fragmentation metrics); see
@@ -181,7 +262,10 @@ playback), plays steady background noise followed by a generated 440 Hz tone wit
 `paplay`, and checks that noise opens no chunk while the tone produces one valid raw WAV
 chunk and a finalized live speaker intervention. The ignored `live_diarization` test
 feeds a real WAV chunk through the streaming splitter with the real TitaNet model (e.g.
-chunk 344 produces three speaker interventions). All other tests are offline: synthetic
+chunk 344 produces three speaker interventions). The ignored `live_pulse` run also plays
+the English speech fixture into the isolated sink in a second session and asserts that at
+least one non-empty `transcript.jsonl` line comes out of the full
+VAD → diarizer → intervention → transcript-worker chain. All other tests are offline: synthetic
 PCM and fake embedders exercise the VAD gate (noise, blips, RMS floor, pre-roll, trailing
 trim), live splitting (clusters, speaker bands, merge/rotation/failure), chunk rotation,
 partial final frames, manifest updates, Pulse parsing/provisioning, and TUI state
@@ -198,9 +282,15 @@ formats/rates, silence, and noise.
 | `src/wav.rs` | Chunked WAV writer with header patching and syncs |
 | `src/vad.rs` | WebRTC VAD detector (native-format 16 kHz mono copy), speech gate, pre-roll/pending buffers, RMS floor |
 | `src/diarization.rs` | In-process TitaNet/sherpa-onnx embedder, online speaker clusters, streaming island splitter, live intervention writer |
-| `src/recorder.rs` | Recorder orchestration, `parec` workers, supervised diarizer threads/bounded queue, chunk rotation, status |
-| `src/tui.rs` | Ratatui picker/recording UI, live-split checkbox, key handling |
-| `tests/live_pulse.rs` | Ignored live PulseAudio smoke test (raw chunk + finalized intervention) |
+| `src/transcribe.rs` | Pinned GGUF specs, model resolution/verification (size + cached sha256), WAV decode, 16 kHz mono conversion, language ID, `Transcriber` seam over `transcribe-cpp` |
+| `src/speakers.rs` | Read-only STT-TTS speaker store loader (`speakers.json` + `prototypes.npz`) and cosine matcher |
+| `src/transcript.rs` | `TranscriptEntry`, crash-safe `transcript.jsonl` writer/reader, byte-bounded supervised transcript worker |
+| `src/recorder.rs` | Recorder orchestration, `parec` workers, supervised diarizer threads/bounded queue, transcript worker wiring, chunk rotation, status |
+| `src/tui.rs` | Ratatui picker/recording UI, live-split checkbox, transcript pane, transcript review screen, key handling |
+| `examples/asr_link_probe.rs` | Build/run gate for the combined native link |
+| `tests/live_pulse.rs` | Ignored live PulseAudio smoke test (raw chunk + finalized intervention + end-to-end `transcript.jsonl`) |
+| `tests/live_transcribe.rs` | Ignored real-model ASR check against `tests/fixtures/asr/` |
+| `tests/live_speakers.rs` | Ignored real STT-TTS store matching check |
 | `tests/live_diarization.rs` | Ignored real-model streaming check on a WAV chunk (`DNOTETAKER_DIARIZATION_WAV`) |
 | `.omo/` | Local plan, evidence, and notepads (gitignored) |
 
@@ -208,10 +298,14 @@ formats/rates, silence, and noise.
 
 - Linux-only, PulseAudio/PipeWire-Pulse via `pactl`/`parec`.
 - No live playback/monitoring of selected sources while recording.
-- No pause/resume, chapter marks, compressed codecs, or STT transcription in this
-  version; the manifest and separate tracks are structured for later STT consumption.
+- No pause/resume, chapter marks, or compressed codecs. Transcription is live and
+  turn-based only: no streaming partials, no re-transcription of raw chunks, and no STT
+  pipeline beyond `transcript.jsonl`.
 - Live speaker labels are anonymous and local to each track (`S1..Sn`, capped at 64);
-  matching names against the STT-TTS speaker store is a future step. Overlapping
+  Enrolled names are read from a snapshot of the STT-TTS store and never written back:
+  there is no enrollment, no name learning, and no voice matching across sessions.
+  Transcription requires live speaker splitting to be on. Mirrored sources (mic plus the
+  output monitor it feeds) produce duplicate transcript lines. Overlapping
   speakers, very short interjections (<300 ms), same-speaker merging across a VAD gate
   close, and speaker changes inside a pause-free island block are not reliably split.
   Model loading failure disables interventions with a warning while raw chunks continue.

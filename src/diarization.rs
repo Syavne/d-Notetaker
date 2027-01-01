@@ -1,6 +1,7 @@
 use crate::pulse::SampleSpec;
 use crate::recorder::TrackShared;
 use crate::session::{InterventionManifest, ManifestStore};
+use crate::speakers::{SpeakerMatch, SpeakerStore};
 use crate::vad::{GateFrame, resample_frame_16k_mono};
 use crate::wav::WavChunkWriter;
 use anyhow::{Context, Result, anyhow, bail};
@@ -28,6 +29,9 @@ pub const MIN_NEW_SPEAKER_ISLANDS: usize = 2;
 pub const SINGLE_ISLAND_MINT_MS: u64 = 3000;
 pub const PENDING_MATCH_THRESHOLD: f32 = 0.45;
 pub const SHORT_ASSIGN_FLOOR: f32 = 0.05;
+/// How many cluster prototypes are compared against the enrolled speaker store when a
+/// turn is published. Keeps the store comparison at O(4 x store vectors) per turn.
+pub const MAX_IDENTITY_PROTOTYPES: usize = 4;
 
 pub fn default_model_path() -> PathBuf {
   std::env::var_os(MODEL_ENV)
@@ -84,6 +88,9 @@ impl Default for DiarizationConfig {
 
 pub trait SpeakerEmbedder: Send + Sync {
   fn embed(&self, samples_16k: &[f32]) -> Result<Vec<f32>>;
+  /// Embedding width this model produces. The enrolled speaker store is only matched
+  /// when its vectors have exactly this width (`speakers::SpeakerStore::load`).
+  fn dim(&self) -> usize;
 }
 
 pub struct SherpaSpeakerEmbedder {
@@ -119,6 +126,15 @@ impl SherpaSpeakerEmbedder {
 }
 
 impl SpeakerEmbedder for SherpaSpeakerEmbedder {
+  /// Embedding width of the loaded model (192 for nemo_en_titanet_small).
+  fn dim(&self) -> usize {
+    let guard = self
+      .extractor
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.dim().max(0) as usize
+  }
+
   fn embed(&self, samples_16k: &[f32]) -> Result<Vec<f32>> {
     if samples_16k.is_empty() {
       bail!("empty audio for speaker embedding");
@@ -216,6 +232,38 @@ struct ActiveTurn {
   manifest_index: Option<usize>,
   start_ms: u64,
   data_bytes: u64,
+  /// Manifest-relative intervention path, published with the finalized-turn event.
+  file: String,
+  /// On-disk path; `None` only in dry-run mode, which writes no WAV.
+  path: Option<PathBuf>,
+}
+
+/// Publisher for finalized turns. `publish` must never block: the diarizer thread
+/// produces turns for the whole session and parking on a slow ASR worker would stall
+/// intervention writing. Overflow policy (drop + count + report) lives in the sink.
+pub trait TurnSink: Send + Sync {
+  fn publish(&self, turn: &FinalizedTurn);
+}
+
+/// One finalized intervention WAV, published to the transcript worker.
+///
+/// Carries the file path and metadata only, never PCM: the ASR worker reads the finished
+/// WAV from disk, so the diarizer never blocks on inference and the queue stays
+/// byte-cheap. `path` is `None` only for dry-run splitters, which write no WAV.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FinalizedTurn {
+  pub file: String,
+  pub path: Option<PathBuf>,
+  pub track_index: usize,
+  pub speaker: String,
+  pub start_ms: u64,
+  pub duration_ms: u64,
+  pub data_bytes: u64,
+  pub confidence: Option<f64>,
+  pub uncertain: bool,
+  pub matched_id: Option<String>,
+  pub matched_name: Option<String>,
+  pub matched_score: Option<f32>,
 }
 
 pub struct LiveSplitter {
@@ -229,6 +277,8 @@ pub struct LiveSplitter {
   track_id: String,
   track_dir: PathBuf,
   shared: Option<Arc<TrackShared>>,
+  turn_sink: Option<Arc<dyn TurnSink>>,
+  speaker_store: Option<Arc<SpeakerStore>>,
   completed_turns: Vec<EvaluatedTurn>,
   clusters: Vec<SpeakerCluster>,
   pending_speakers: Vec<PendingSpeaker>,
@@ -315,6 +365,8 @@ impl LiveSplitter {
       track_id,
       track_dir,
       shared,
+      turn_sink: None,
+      speaker_store: None,
       completed_turns: Vec::new(),
       clusters: Vec::new(),
       pending_speakers: Vec::new(),
@@ -331,6 +383,37 @@ impl LiveSplitter {
 
   pub fn completed_turns(&self) -> &[EvaluatedTurn] {
     &self.completed_turns
+  }
+
+  /// Publishes every finalized turn to `sink`; the sink must be non-blocking.
+  #[must_use]
+  pub fn with_turn_sink(mut self, sink: Arc<dyn TurnSink>) -> Self {
+    self.turn_sink = Some(sink);
+    self
+  }
+
+  /// Enables enrolled-speaker naming of published turns (read-only store).
+  #[must_use]
+  pub fn with_speaker_store(mut self, store: Arc<SpeakerStore>) -> Self {
+    self.speaker_store = Some(store);
+    self
+  }
+
+  /// Best enrolled-profile match for one local label, from that cluster's most recent
+  /// prototypes (at most [`MAX_IDENTITY_PROTOTYPES`]). Runs on the diarizer thread, so
+  /// the transcript worker never re-embeds or re-compares.
+  fn matched_identity(&self, label: &str) -> Option<SpeakerMatch> {
+    let store = self.speaker_store.as_ref()?;
+    let cluster = self
+      .clusters
+      .iter()
+      .find(|cluster| cluster.label == label)?;
+    let keep = cluster.prototypes.len().min(MAX_IDENTITY_PROTOTYPES);
+    if keep == 0 {
+      return None;
+    }
+    let prototypes = cluster.prototypes[cluster.prototypes.len() - keep..].to_vec();
+    store.best_match(&prototypes)
   }
 
   fn set_problem(&self, message: impl Into<String>) {
@@ -785,13 +868,13 @@ impl LiveSplitter {
     let first_index = frames[0].index;
     let start_ms = frames_to_ms(first_index, self.frame_samples, self.spec.rate);
     let dry_run = self.manifest.is_none();
-    let (writer, manifest_index) = if dry_run {
-      (None, None)
+    let filename = format!(
+      "{:06}_{}_{:09}ms.wav",
+      self.next_turn_number, label, start_ms
+    );
+    let (writer, manifest_index, file, path) = if dry_run {
+      (None, None, filename.clone(), None)
     } else {
-      let filename = format!(
-        "{:06}_{}_{:09}ms.wav",
-        self.next_turn_number, label, start_ms
-      );
       let relative = format!("{}/interventions/{}", self.track_id, filename);
       let directory = self.track_dir.join("interventions");
       std::fs::create_dir_all(&directory)
@@ -805,7 +888,7 @@ impl LiveSplitter {
       let manifest_index = match manifest.add_intervention(
         self.track_index,
         InterventionManifest {
-          file: relative,
+          file: relative.clone(),
           speaker: label.clone(),
           start_ms,
           duration_ms: None,
@@ -821,7 +904,7 @@ impl LiveSplitter {
           None
         }
       };
-      (Some(writer), manifest_index)
+      (Some(writer), manifest_index, relative, Some(path))
     };
     self.next_turn_number += 1;
     if let Some(shared) = &self.shared {
@@ -835,6 +918,8 @@ impl LiveSplitter {
       manifest_index,
       start_ms,
       data_bytes: 0,
+      file,
+      path,
     });
     self.write_turn_frames(frames)
   }
@@ -878,6 +963,7 @@ impl LiveSplitter {
   }
 
   fn finish_turn_writer(&mut self, turn: ActiveTurn) -> Result<()> {
+    let label = turn.label.clone();
     let data_bytes = match turn.writer {
       Some(writer) => writer.finish()?,
       None => turn.data_bytes,
@@ -892,12 +978,33 @@ impl LiveSplitter {
     }
     if self.manifest.is_none() {
       self.completed_turns.push(EvaluatedTurn {
-        speaker: turn.label,
+        speaker: label.clone(),
         start_ms: turn.start_ms,
         duration_ms,
         confidence: turn.confidence,
         uncertain: turn.uncertain,
       });
+    }
+    // Published on both the production (manifest-backed) path and the dry-run test
+    // path: a transcript worker attached to a real session must receive turns even
+    // though only the dry-run path keeps `completed_turns`.
+    if let Some(sink) = &self.turn_sink {
+      let identity = self.matched_identity(&label);
+      let event = FinalizedTurn {
+        file: turn.file.clone(),
+        path: turn.path.clone(),
+        track_index: self.track_index,
+        speaker: label.clone(),
+        start_ms: turn.start_ms,
+        duration_ms,
+        data_bytes,
+        confidence: turn.confidence,
+        uncertain: turn.uncertain,
+        matched_id: identity.as_ref().map(|matched| matched.profile_id.clone()),
+        matched_name: identity.as_ref().and_then(|matched| matched.name.clone()),
+        matched_score: identity.as_ref().map(|matched| matched.score),
+      };
+      sink.publish(&event);
     }
     if let Some(shared) = &self.shared {
       shared.intervention_finished();
@@ -937,6 +1044,7 @@ mod tests {
   use chrono::{Local, TimeZone};
   use std::fs;
   use std::sync::atomic::{AtomicU64, Ordering};
+  use std::sync::mpsc::SyncSender;
 
   static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -990,6 +1098,9 @@ mod tests {
 
   struct BucketEmbedder;
   impl SpeakerEmbedder for BucketEmbedder {
+    fn dim(&self) -> usize {
+      3
+    }
     fn embed(&self, samples_16k: &[f32]) -> Result<Vec<f32>> {
       let mean = samples_16k.iter().sum::<f32>() / samples_16k.len() as f32;
       let bucket = if mean > 0.4 {
@@ -1007,6 +1118,9 @@ mod tests {
 
   struct FailingEmbedder;
   impl SpeakerEmbedder for FailingEmbedder {
+    fn dim(&self) -> usize {
+      3
+    }
     fn embed(&self, _samples_16k: &[f32]) -> Result<Vec<f32>> {
       bail!("synthetic embedder failure")
     }
@@ -1016,6 +1130,9 @@ mod tests {
     vectors: Mutex<Vec<Vec<f32>>>,
   }
   impl SpeakerEmbedder for SequenceEmbedder {
+    fn dim(&self) -> usize {
+      3
+    }
     fn embed(&self, _samples_16k: &[f32]) -> Result<Vec<f32>> {
       let mut vectors = self.vectors.lock().unwrap();
       if vectors.is_empty() {
@@ -1643,6 +1760,259 @@ mod tests {
       .map(|item| item.uncertain)
       .collect();
     assert_eq!(uncertain, vec![false, true, false, true]);
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  struct ChannelSink {
+    tx: Mutex<SyncSender<FinalizedTurn>>,
+  }
+  impl TurnSink for ChannelSink {
+    fn publish(&self, turn: &FinalizedTurn) {
+      let _ = self.tx.lock().unwrap().try_send(turn.clone());
+    }
+  }
+
+  fn channel_sink(tx: SyncSender<FinalizedTurn>) -> Arc<dyn TurnSink> {
+    Arc::new(ChannelSink { tx: Mutex::new(tx) })
+  }
+
+  #[test]
+  fn finalized_turn_event_is_emitted_on_manifest_path() {
+    let root = temp_root("turn-event");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      Arc::new(BucketEmbedder),
+      manifest.clone(),
+      0,
+      track_id.clone(),
+      shared.clone(),
+      test_config(),
+    )
+    .with_turn_sink(channel_sink(tx));
+    for index in 0..20 {
+      splitter.push_frame(frame(index, 0.6, true)).unwrap();
+    }
+    splitter.end_segment().unwrap();
+
+    let events: Vec<FinalizedTurn> = rx.try_iter().collect();
+    assert_eq!(events.len(), 1, "one finalized turn: {events:?}");
+    let event = &events[0];
+    assert_eq!(event.track_index, 0);
+    assert_eq!(event.speaker, "S1");
+    assert_eq!(event.duration_ms, bytes_to_ms(event.data_bytes, &spec()));
+    assert!(event.data_bytes > 0);
+    assert!(!event.uncertain);
+    assert_eq!(
+      event.file,
+      format!("{track_id}/interventions/000001_S1_000000000ms.wav")
+    );
+    let path = event.path.clone().expect("manifest path has a real WAV");
+    assert!(
+      path.is_file(),
+      "published path must exist: {}",
+      path.display()
+    );
+    assert_eq!(
+      path.file_name().unwrap().to_str().unwrap(),
+      "000001_S1_000000000ms.wav"
+    );
+    assert_eq!(
+      manifest.snapshot().tracks[0].interventions[0].file,
+      event.file,
+      "event file matches the manifest entry"
+    );
+    assert_eq!(
+      manifest.snapshot().tracks[0].interventions[0].data_bytes,
+      event.data_bytes
+    );
+    assert!(event.matched_id.is_none(), "no store attached, no identity");
+    assert!(shared.problem().is_none(), "{:?}", shared.problem());
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn finalized_turn_event_is_emitted_in_dry_run_path() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    let mut splitter =
+      LiveSplitter::new_dry_run(spec(), 20, Arc::new(BucketEmbedder), test_config())
+        .with_turn_sink(channel_sink(tx));
+    for index in 0..20 {
+      splitter.push_frame(frame(index, 0.6, true)).unwrap();
+    }
+    splitter.end_segment().unwrap();
+
+    let events: Vec<FinalizedTurn> = rx.try_iter().collect();
+    assert_eq!(
+      events.len(),
+      1,
+      "dry-run path also publishes turns: {events:?}"
+    );
+    assert_eq!(events[0].speaker, "S1");
+    assert!(events[0].path.is_none(), "dry-run writes no WAV");
+    assert_eq!(events[0].file, "000001_S1_000000000ms.wav");
+    assert_eq!(splitter.completed_turns().len(), 1);
+  }
+
+  #[test]
+  fn finalized_turn_event_carries_matched_store_identity() {
+    let store_dir = temp_root("identity-store");
+    let json = serde_json::json!({
+      "version": 1,
+      "next_id": 2,
+      "last_mint_ts": 0,
+      "speakers": { "spk_0001": { "name": "Ada Q", "status": "confirmed", "prototypes": 1 } }
+    });
+    fs::write(
+      store_dir.join(crate::speakers::STORE_JSON),
+      json.to_string(),
+    )
+    .unwrap();
+    let ids = crate::speakers::write_npy_ids(&["spk_0001"], 8, false);
+    let vectors = crate::speakers::write_npy_f4(&[vec![1.0, 0.0, 0.0]], 3, false);
+    crate::speakers::write_npz(
+      &store_dir.join(crate::speakers::PROTOTYPES_NPZ),
+      &ids,
+      &vectors,
+    )
+    .unwrap();
+    let store = Arc::new(crate::speakers::SpeakerStore::load(&store_dir, 3).expect("test store"));
+
+    let root = temp_root("identity-turn");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      Arc::new(BucketEmbedder),
+      manifest,
+      0,
+      track_id,
+      shared.clone(),
+      test_config(),
+    )
+    .with_turn_sink(channel_sink(tx))
+    .with_speaker_store(store);
+    // BucketEmbedder maps a 0.6 amplitude island to the one-hot vector [1, 0, 0],
+    // which is exactly the stored prototype of spk_0001.
+    for index in 0..20 {
+      splitter.push_frame(frame(index, 0.6, true)).unwrap();
+    }
+    splitter.end_segment().unwrap();
+
+    let events: Vec<FinalizedTurn> = rx.try_iter().collect();
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert_eq!(
+      event.speaker, "S1",
+      "the local label stays visible beside the name"
+    );
+    assert_eq!(event.matched_id.as_deref(), Some("spk_0001"));
+    assert_eq!(event.matched_name.as_deref(), Some("Ada Q"));
+    assert!(
+      event.matched_score.is_some_and(|score| score > 0.99),
+      "stored prototype must match itself: {:?}",
+      event.matched_score
+    );
+    assert!(shared.problem().is_none(), "{:?}", shared.problem());
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(store_dir).unwrap();
+  }
+
+  #[test]
+  fn unmatched_cluster_publishes_no_identity() {
+    let store_dir = temp_root("identity-miss");
+    let json = serde_json::json!({
+      "version": 1,
+      "next_id": 2,
+      "last_mint_ts": 0,
+      "speakers": { "spk_0001": { "name": "Ada Q", "status": "confirmed", "prototypes": 1 } }
+    });
+    fs::write(
+      store_dir.join(crate::speakers::STORE_JSON),
+      json.to_string(),
+    )
+    .unwrap();
+    let ids = crate::speakers::write_npy_ids(&["spk_0001"], 8, false);
+    let vectors = crate::speakers::write_npy_f4(&[vec![0.0, 0.0, 1.0]], 3, false);
+    crate::speakers::write_npz(
+      &store_dir.join(crate::speakers::PROTOTYPES_NPZ),
+      &ids,
+      &vectors,
+    )
+    .unwrap();
+    let store = Arc::new(crate::speakers::SpeakerStore::load(&store_dir, 3).expect("test store"));
+
+    let root = temp_root("identity-miss-turn");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      Arc::new(BucketEmbedder),
+      manifest,
+      0,
+      track_id,
+      shared.clone(),
+      test_config(),
+    )
+    .with_turn_sink(channel_sink(tx))
+    .with_speaker_store(store);
+    for index in 0..20 {
+      splitter.push_frame(frame(index, 0.6, true)).unwrap();
+    }
+    splitter.end_segment().unwrap();
+    let events: Vec<FinalizedTurn> = rx.try_iter().collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].speaker, "S1");
+    assert!(
+      events[0].matched_id.is_none(),
+      "orthogonal voice stays a local label"
+    );
+    assert!(events[0].matched_score.is_none());
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(store_dir).unwrap();
+  }
+
+  #[test]
+  fn lossy_turn_sink_does_not_lose_the_intervention() {
+    let root = temp_root("turn-overflow");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    // Capacity 0: the sink drops everything, exactly like a stuck ASR worker whose
+    // queue is full. Drop accounting belongs to the sink, not to the diarizer.
+    let (tx, _rx) = std::sync::mpsc::sync_channel(0);
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      Arc::new(BucketEmbedder),
+      manifest.clone(),
+      0,
+      track_id,
+      shared.clone(),
+      test_config(),
+    )
+    .with_turn_sink(channel_sink(tx));
+    for index in 0..20 {
+      splitter.push_frame(frame(index, 0.6, true)).unwrap();
+    }
+    splitter.end_segment().unwrap();
+
+    assert!(
+      shared.problem().is_none(),
+      "a lossy sink alone is not a track problem: {:?}",
+      shared.problem()
+    );
+    let snapshot = manifest.snapshot();
+    let item = &snapshot.tracks[0].interventions[0];
+    assert_eq!(item.speaker, "S1");
+    assert!(item.finalized, "the intervention still finalizes normally");
+    assert!(item.data_bytes > 0);
     fs::remove_dir_all(root).unwrap();
   }
 }

@@ -1,0 +1,1472 @@
+//! Crash-safe session transcript and the supervised ASR worker that fills it.
+//!
+//! The worker consumes finalized-turn events published by the diarizers, reads each
+//! finished intervention WAV off disk, and appends one JSON object per recognized turn
+//! to `transcript.jsonl` in the session directory. It never runs on a capture or
+//! diarizer thread, never holds PCM, and is bounded by the audio its queued turns
+//! reference, so a slow or stuck ASR pass costs transcript lines, never audio.
+
+use std::fs;
+use std::fs::File;
+use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{
+  Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel,
+};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use std::time::Instant;
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::diarization::{FinalizedTurn, TurnSink};
+use crate::transcribe::{
+  ModelOverrides, PARAKEET_ULTRA, ParakeetTranscriber, Transcriber, hf_cache_roots, read_wav,
+  resolve_model_with_roots, to_16k_mono_f32,
+};
+
+/// Transcript file name inside the session directory.
+pub const TRANSCRIPT_FILE: &str = "transcript.jsonl";
+/// Byte bound on the audio referenced by queued turns, mirroring the diarizer channel's
+/// 8 MiB target. One turn is always admitted on an empty queue so a large island is not
+/// starved, which makes the bound `target + one turn`.
+pub const TRANSCRIPT_QUEUE_TARGET_BYTES: u64 = 8 * 1024 * 1024;
+/// Hard message valve, independent of the byte bound.
+pub const TRANSCRIPT_QUEUE_MESSAGES: usize = 256;
+/// Budget the worker may spend transcribing turns that were already queued when the
+/// recorder closed the queue. Beyond it the remaining turns are dropped and counted, so
+/// pressing stop never waits on an unbounded amount of ASR work (audio is already
+/// complete and synced by then). One in-flight turn cannot be interrupted.
+pub const TRANSCRIPT_SHUTDOWN_BUDGET: Duration = Duration::from_secs(30);
+/// Entries returned by a live snapshot: the TUI pane needs a screenful, and capping the
+/// clone bounds how long the state mutex is held against the diarizer's drop accounting.
+pub const TRANSCRIPT_SNAPSHOT_TAIL: usize = 500;
+/// Shutdown poll interval: the worker exits within one interval of `shutdown()` even if
+/// a sender leaks somewhere, so `Recorder::stop` can never hang on the ASR worker.
+pub const TRANSCRIPT_SHUTDOWN_POLL: Duration = Duration::from_millis(100);
+/// In-memory snapshot cap; older entries fall out of the live snapshot (the file keeps
+/// everything) so a long session cannot grow the snapshot without bound.
+pub const MAX_SNAPSHOT_ENTRIES: usize = 10_000;
+
+/// One recognized turn, as written to `transcript.jsonl`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptEntry {
+  pub track_id: String,
+  pub file: String,
+  /// Track-local diarizer label: `S1..Sn` or `U`.
+  pub speaker: String,
+  /// Enrolled store profile id when a name was confidently matched.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub speaker_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub speaker_name: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub speaker_score: Option<f32>,
+  pub start_ms: u64,
+  pub duration_ms: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub lang: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub lang_prob: Option<f32>,
+  pub text: String,
+}
+
+impl TranscriptEntry {
+  /// Label shown to the user, matching `SpeakerMatch::label()`: enrolled name, then the
+  /// enrolled profile id (STT-TTS has unnamed confirmed profiles), then the local label.
+  pub fn display_name(&self) -> &str {
+    self
+      .speaker_name
+      .as_deref()
+      .or(self.speaker_id.as_deref())
+      .unwrap_or(&self.speaker)
+  }
+}
+
+pub fn transcript_path(session_dir: &Path) -> PathBuf {
+  session_dir.join(TRANSCRIPT_FILE)
+}
+
+/// Sorts by session time, ties broken by track id (which is index-prefixed).
+pub fn sort_entries(entries: &mut [TranscriptEntry]) {
+  entries.sort_by(|a, b| {
+    a.start_ms
+      .cmp(&b.start_ms)
+      .then_with(|| a.track_id.cmp(&b.track_id))
+  });
+}
+
+/// Append-only JSONL writer: one fsynced object per line, created lazily so a session
+/// that recognizes nothing has no transcript file. A failed append is rolled back to the
+/// last complete line and disables the writer, so the file can never gain a corrupt
+/// mid-file line that would make the whole transcript unreadable.
+#[derive(Debug)]
+pub struct TranscriptWriter {
+  path: PathBuf,
+  file: Option<File>,
+  written: usize,
+  good_len: u64,
+  poisoned: Option<String>,
+  #[cfg(test)]
+  inject_failure: bool,
+}
+
+impl TranscriptWriter {
+  pub fn new(path: &Path) -> Self {
+    Self {
+      path: path.to_path_buf(),
+      file: None,
+      written: 0,
+      good_len: 0,
+      poisoned: None,
+      #[cfg(test)]
+      inject_failure: false,
+    }
+  }
+
+  #[cfg(test)]
+  pub fn fail_next_append(&mut self) {
+    self.inject_failure = true;
+  }
+
+  pub fn written(&self) -> usize {
+    self.written
+  }
+
+  pub fn append(&mut self, entry: &TranscriptEntry) -> Result<()> {
+    if let Some(reason) = &self.poisoned {
+      bail!("transcript writer is disabled after an earlier failure: {reason}");
+    }
+    let mut line = serde_json::to_string(entry).context("serialize transcript entry")?;
+    line.push('\n');
+    let file = match self.file.as_mut() {
+      Some(file) => file,
+      None => {
+        let file = fs::OpenOptions::new()
+          .create(true)
+          .append(true)
+          .open(&self.path)
+          .with_context(|| format!("open transcript {}", self.path.display()))?;
+        self.good_len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+        self.file.insert(file)
+      }
+    };
+    let appended = (|| -> Result<()> {
+      #[cfg(test)]
+      if self.inject_failure {
+        self.inject_failure = false;
+        // Half a line is exactly the fault the rollback has to survive.
+        file.write_all(&line.as_bytes()[..line.len() / 2])?;
+        bail!("injected partial write");
+      }
+      // One buffer, one write, then fsync: the documented crash window is at most the
+      // line being appended, even against power loss.
+      file
+        .write_all(line.as_bytes())
+        .with_context(|| format!("write {}", self.path.display()))?;
+      file
+        .sync_all()
+        .with_context(|| format!("sync {}", self.path.display()))
+    })();
+    if let Err(error) = appended {
+      let reason = format!("{error:#}");
+      if let Err(truncate_error) = file.set_len(self.good_len) {
+        let _ = truncate_error;
+      }
+      self.poisoned = Some(reason.clone());
+      return Err(anyhow!("write {}: {reason}", self.path.display()));
+    }
+    self.good_len += line.len() as u64;
+    self.written += 1;
+    Ok(())
+  }
+
+  /// Durability point for `Recorder::stop`.
+  pub fn sync_to_disk(&mut self) -> Result<()> {
+    if let Some(file) = &self.file {
+      file
+        .sync_all()
+        .with_context(|| format!("sync transcript {}", self.path.display()))?;
+    }
+    Ok(())
+  }
+}
+
+/// Reads a transcript, tolerating a missing file and a truncated final line (the crash
+/// window between the per-line flush and the stop `sync_all`).
+pub fn read_transcript(path: &Path) -> Result<Vec<TranscriptEntry>> {
+  let text = match fs::read_to_string(path) {
+    Ok(text) => text,
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+    Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+  };
+  let lines: Vec<&str> = text.lines().collect();
+  let mut entries = Vec::with_capacity(lines.len());
+  for (index, line) in lines.iter().enumerate() {
+    let line = line.trim_end_matches(['\r']);
+    if line.is_empty() {
+      continue;
+    }
+    match serde_json::from_str::<TranscriptEntry>(line) {
+      Ok(entry) => entries.push(entry),
+      Err(_error) if index + 1 == lines.len() => break,
+      Err(error) => {
+        return Err(anyhow!(
+          "{} line {} is corrupt: {error}",
+          path.display(),
+          index + 1
+        ));
+      }
+    }
+  }
+  Ok(entries)
+}
+
+#[derive(Debug, Default)]
+struct SharedState {
+  entries: Vec<TranscriptEntry>,
+  problem: Option<String>,
+}
+
+/// Session-wide transcript state the recorder and TUI read: counters, the first problem,
+/// and a bounded live snapshot.
+#[derive(Debug)]
+pub struct TranscriptShared {
+  state: Mutex<SharedState>,
+  dropped: AtomicU64,
+  written: AtomicU64,
+  available: AtomicBool,
+}
+
+impl Default for TranscriptShared {
+  fn default() -> Self {
+    Self {
+      state: Mutex::new(SharedState::default()),
+      dropped: AtomicU64::new(0),
+      written: AtomicU64::new(0),
+      available: AtomicBool::new(true),
+    }
+  }
+}
+
+impl TranscriptShared {
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  pub fn record(&self, entry: TranscriptEntry) {
+    let mut state = self
+      .state
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.entries.push(entry);
+    if state.entries.len() > MAX_SNAPSHOT_ENTRIES {
+      let excess = state.entries.len() - MAX_SNAPSHOT_ENTRIES;
+      state.entries.drain(0..excess);
+    }
+    self.written.fetch_add(1, Ordering::SeqCst);
+  }
+
+  /// First problem wins, like the per-track problem field.
+  pub fn set_problem(&self, message: impl Into<String>) {
+    let mut state = self
+      .state
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.problem.is_none() {
+      state.problem = Some(message.into());
+    }
+  }
+
+  /// Turns off transcription for the session and records why.
+  pub fn set_unavailable(&self, message: impl Into<String>) {
+    self.available.store(false, Ordering::SeqCst);
+    self.set_problem(message);
+  }
+
+  pub fn problem(&self) -> Option<String> {
+    self
+      .state
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .problem
+      .clone()
+  }
+
+  /// Counts a turn that produced no transcript line and keeps the first reason; the
+  /// counter is atomic and rendered by the TUI, so the stored reason never freezes a
+  /// stale count or masks a different later reason.
+  pub fn count_dropped(&self, reason: &str) {
+    self.dropped.fetch_add(1, Ordering::SeqCst);
+    self.set_problem(format!("dropped transcript line: {reason}"));
+  }
+
+  pub fn dropped(&self) -> u64 {
+    self.dropped.load(Ordering::SeqCst)
+  }
+
+  pub fn written(&self) -> u64 {
+    self.written.load(Ordering::SeqCst)
+  }
+
+  pub fn available(&self) -> bool {
+    self.available.load(Ordering::SeqCst)
+  }
+
+  /// Live snapshot: the most recent `TRANSCRIPT_SNAPSHOT_TAIL` entries, sorted by
+  /// session time. The full transcript is always on disk for the review screen.
+  pub fn snapshot(&self) -> Vec<TranscriptEntry> {
+    let mut entries = {
+      let state = self
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      let keep = state.entries.len().min(TRANSCRIPT_SNAPSHOT_TAIL);
+      state.entries[state.entries.len() - keep..].to_vec()
+    };
+    sort_entries(&mut entries);
+    entries
+  }
+}
+
+/// Bounded, non-blocking turn queue shared by every diarizer.
+#[derive(Clone)]
+pub struct TranscriptQueue {
+  sender: SyncSender<FinalizedTurn>,
+  shared: Arc<TranscriptShared>,
+  queued_bytes: Arc<AtomicU64>,
+  admission: Arc<Mutex<bool>>,
+  closed: Arc<AtomicBool>,
+  target_bytes: u64,
+}
+
+impl TranscriptQueue {
+  pub fn new(
+    shared: Arc<TranscriptShared>,
+    messages: usize,
+    target_bytes: u64,
+  ) -> (Self, Receiver<FinalizedTurn>) {
+    let (sender, receiver) = sync_channel::<FinalizedTurn>(messages.max(1));
+    (
+      Self {
+        sender,
+        shared,
+        queued_bytes: Arc::new(AtomicU64::new(0)),
+        admission: Arc::new(Mutex::new(false)),
+        closed: Arc::new(AtomicBool::new(false)),
+        target_bytes,
+      },
+      receiver,
+    )
+  }
+
+  pub fn queued_bytes(&self) -> u64 {
+    self.queued_bytes.load(Ordering::SeqCst)
+  }
+
+  /// Reserves queue bytes atomically with the cap check, so concurrent diarizers cannot
+  /// overshoot the bound or leak bytes past the worker's release. An empty queue always
+  /// admits one turn so a large island is never starved.
+  fn reserve(&self, bytes: u64) -> bool {
+    let mut current = self.queued_bytes.load(Ordering::SeqCst);
+    loop {
+      if current > 0 && current.saturating_add(bytes) > self.target_bytes {
+        return false;
+      }
+      match self.queued_bytes.compare_exchange_weak(
+        current,
+        current.saturating_add(bytes),
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+      ) {
+        Ok(_) => return true,
+        Err(actual) => current = actual,
+      }
+    }
+  }
+
+  fn release(&self, bytes: u64) {
+    release_bytes(&self.queued_bytes, bytes);
+  }
+
+  /// Tells every sender to stop accepting turns; the worker then drains the queue and
+  /// exits. Admission and close share one lock, so once this returns no sender can still
+  /// enqueue a turn that the drain would miss. `shutdown` calls this, so a leaked sender
+  /// can only delay, never hang, a stop.
+  pub fn close(&self) {
+    let mut admission = self
+      .admission
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *admission = true;
+    self.closed.store(true, Ordering::SeqCst);
+  }
+}
+
+impl TurnSink for TranscriptQueue {
+  /// Never blocks: an over-cap turn is dropped, counted, and reported.
+  fn publish(&self, turn: &FinalizedTurn) {
+    let bytes = turn.data_bytes;
+    let admission = self
+      .admission
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *admission {
+      drop(admission);
+      self
+        .shared
+        .count_dropped("transcript worker is shutting down");
+      return;
+    }
+    if !self.reserve(bytes) {
+      drop(admission);
+      self
+        .shared
+        .count_dropped("transcript queue byte cap reached");
+      return;
+    }
+    match self.sender.try_send(turn.clone()) {
+      Ok(()) => {
+        drop(admission);
+      }
+      Err(TrySendError::Full(_)) => {
+        self.release(bytes);
+        drop(admission);
+        self.shared.count_dropped("transcript queue full");
+      }
+      Err(TrySendError::Disconnected(_)) => {
+        self.release(bytes);
+        drop(admission);
+        self.shared.count_dropped("transcript worker is gone");
+      }
+    }
+  }
+}
+
+/// Result of shutting the worker down.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscriptSummary {
+  pub written: u64,
+  pub dropped: u64,
+  pub problem: Option<String>,
+  pub path: PathBuf,
+}
+
+/// The supervised transcript worker plus the queue handle handed to diarizers.
+pub struct TranscriptWorker {
+  queue: Option<TranscriptQueue>,
+  receiver_dropped: bool,
+  handle: Option<JoinHandle<()>>,
+  shared: Arc<TranscriptShared>,
+  path: PathBuf,
+}
+
+impl TranscriptWorker {
+  /// Starts the worker thread. `factory` builds the transcriber **on the worker
+  /// thread**, so resolving, hashing and loading the 740 MB GGUF never stalls
+  /// `Recorder::start_with_options`.
+  pub fn start<F>(session_dir: &Path, track_ids: Vec<String>, factory: F) -> Self
+  where
+    F: FnOnce() -> Result<Box<dyn Transcriber>> + Send + 'static,
+  {
+    Self::start_with(
+      Arc::new(TranscriptShared::new()),
+      session_dir,
+      track_ids,
+      factory,
+    )
+  }
+
+  pub fn start_with<F>(
+    shared: Arc<TranscriptShared>,
+    session_dir: &Path,
+    track_ids: Vec<String>,
+    factory: F,
+  ) -> Self
+  where
+    F: FnOnce() -> Result<Box<dyn Transcriber>> + Send + 'static,
+  {
+    Self::start_with_budget(
+      shared,
+      session_dir,
+      track_ids,
+      TRANSCRIPT_SHUTDOWN_BUDGET,
+      factory,
+    )
+  }
+
+  fn start_with_budget<F>(
+    shared: Arc<TranscriptShared>,
+    session_dir: &Path,
+    track_ids: Vec<String>,
+    shutdown_budget: Duration,
+    factory: F,
+  ) -> Self
+  where
+    F: FnOnce() -> Result<Box<dyn Transcriber>> + Send + 'static,
+  {
+    let path = transcript_path(session_dir);
+    let (queue, receiver) = TranscriptQueue::new(
+      shared.clone(),
+      TRANSCRIPT_QUEUE_MESSAGES,
+      TRANSCRIPT_QUEUE_TARGET_BYTES,
+    );
+    // The worker thread takes the byte counter but never a sender: the channel closes
+    // exactly when every diarizer and the recorder have dropped theirs.
+    let queued_for_thread = queue.queued_bytes.clone();
+    let closed_for_thread = queue.closed.clone();
+    let shared_for_panic = shared.clone();
+    let path_for_thread = path.clone();
+    let handle = thread::Builder::new()
+      .name("transcript".to_string())
+      .spawn(move || {
+        let shared = shared_for_panic;
+        let shared_for_run = shared.clone();
+        let outcome = catch_unwind(AssertUnwindSafe(move || {
+          run_worker(
+            receiver,
+            queued_for_thread,
+            closed_for_thread,
+            shared_for_run,
+            path_for_thread,
+            track_ids,
+            shutdown_budget,
+            factory,
+          )
+        }));
+        match outcome {
+          Ok(result) => {
+            if let Err(error) = result {
+              shared.set_problem(format!("transcript worker stopped: {error:#}"));
+            }
+          }
+          Err(payload) => shared.set_problem(format!(
+            "transcript worker panicked: {}",
+            crate::recorder::panic_message(payload)
+          )),
+        }
+      });
+    match handle {
+      Ok(handle) => Self {
+        queue: Some(queue),
+        receiver_dropped: false,
+        handle: Some(handle),
+        shared,
+        path,
+      },
+      Err(error) => {
+        shared.set_problem(format!("transcript worker could not start: {error}"));
+        Self {
+          queue: Some(queue),
+          receiver_dropped: true,
+          handle: None,
+          shared,
+          path,
+        }
+      }
+    }
+  }
+
+  /// Clone this handle for every diarizer thread.
+  pub fn queue(&self) -> Option<TranscriptQueue> {
+    self.queue.clone()
+  }
+
+  pub fn shared(&self) -> Arc<TranscriptShared> {
+    self.shared.clone()
+  }
+
+  pub fn path(&self) -> &Path {
+    &self.path
+  }
+
+  /// Drops the recorder's own senders (the diarizers dropped theirs when they joined)
+  /// and joins the worker, which drains what is queued and syncs the file.
+  pub fn shutdown(mut self) -> TranscriptSummary {
+    let shared = self.shared.clone();
+    if let Some(queue) = self.queue.take() {
+      queue.close();
+      drop(queue);
+    }
+    if !self.receiver_dropped
+      && let Some(handle) = self.handle.take()
+      && handle.join().is_err()
+    {
+      shared.set_problem("transcript worker thread panicked");
+    }
+    TranscriptSummary {
+      written: shared.written(),
+      dropped: shared.dropped(),
+      problem: shared.problem(),
+      path: self.path.clone(),
+    }
+  }
+}
+
+fn release_bytes(counter: &AtomicU64, bytes: u64) {
+  let mut current = counter.load(Ordering::SeqCst);
+  loop {
+    let next = current.saturating_sub(bytes);
+    match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+      Ok(_) => break,
+      Err(actual) => current = actual,
+    }
+  }
+}
+
+fn count_queued_drops(
+  receiver: &Receiver<FinalizedTurn>,
+  queued_bytes: &AtomicU64,
+  shared: &TranscriptShared,
+  reason: &str,
+) -> usize {
+  let mut counted = 0usize;
+  while let Ok(turn) = receiver.try_recv() {
+    release_bytes(queued_bytes, turn.data_bytes);
+    shared.count_dropped(reason);
+    counted += 1;
+  }
+  counted
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_worker<F>(
+  receiver: Receiver<FinalizedTurn>,
+  queued_bytes: Arc<AtomicU64>,
+  closed: Arc<AtomicBool>,
+  shared: Arc<TranscriptShared>,
+  path: PathBuf,
+  track_ids: Vec<String>,
+  shutdown_budget: Duration,
+  factory: F,
+) -> Result<()>
+where
+  F: FnOnce() -> Result<Box<dyn Transcriber>>,
+{
+  // A failed model load disables transcription for the session, but the thread keeps
+  // consuming until every sender is gone so no turn vanishes uncounted.
+  let mut transcriber = match factory() {
+    Ok(transcriber) => Some(transcriber),
+    Err(error) => {
+      shared.set_unavailable(format!("transcription disabled: {error:#}"));
+      None
+    }
+  };
+  let mut writer = TranscriptWriter::new(&path);
+  // Once the recorder closes the queue, remaining turns get at most
+  // `shutdown_budget` of ASR time; the rest are dropped and counted, so stop never
+  // waits on an unbounded backlog (audio is already complete and synced by then).
+  let mut shutdown_deadline: Option<Instant> = None;
+  loop {
+    let received = match receiver.recv_timeout(TRANSCRIPT_SHUTDOWN_POLL) {
+      Ok(turn) => Some(turn),
+      Err(RecvTimeoutError::Disconnected) => None,
+      Err(RecvTimeoutError::Timeout) => {
+        if closed.load(Ordering::SeqCst) {
+          // Closed admission means no new turn can arrive, so an empty channel is final.
+          match receiver.try_recv() {
+            Ok(turn) => Some(turn),
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => None,
+          }
+        } else {
+          continue;
+        }
+      }
+    };
+    let Some(turn) = received else { break };
+    release_bytes(&queued_bytes, turn.data_bytes);
+    match transcriber.as_mut() {
+      Some(model) => process_turn(model.as_mut(), &mut writer, &turn, &track_ids, &shared),
+      None => {
+        shared.count_dropped("transcription was disabled before the turn could be recognized")
+      }
+    }
+    if transcriber.is_some() && closed.load(Ordering::SeqCst) {
+      let deadline = *shutdown_deadline.get_or_insert_with(|| Instant::now() + shutdown_budget);
+      if Instant::now() >= deadline {
+        count_queued_drops(
+          &receiver,
+          &queued_bytes,
+          &shared,
+          "transcript shutdown budget exhausted",
+        );
+        break;
+      }
+    }
+  }
+  writer.sync_to_disk()?;
+  Ok(())
+}
+
+fn process_turn(
+  transcriber: &mut dyn Transcriber,
+  writer: &mut TranscriptWriter,
+  turn: &FinalizedTurn,
+  track_ids: &[String],
+  shared: &TranscriptShared,
+) {
+  let Some(path) = turn.path.as_ref() else {
+    shared.count_dropped("turn has no audio file");
+    return;
+  };
+  let wav = match read_wav(path) {
+    Ok(wav) => wav,
+    Err(error) => {
+      shared.count_dropped(&format!("could not read {}: {error:#}", path.display()));
+      return;
+    }
+  };
+  let samples = match to_16k_mono_f32(&wav.spec, &wav.pcm) {
+    Ok(samples) => samples,
+    Err(error) => {
+      shared.count_dropped(&format!("could not convert {}: {error:#}", path.display()));
+      return;
+    }
+  };
+  let recognized = match transcriber.transcribe(&samples) {
+    Ok(recognized) => recognized,
+    Err(error) => {
+      shared.count_dropped(&format!("transcription failed: {error:#}"));
+      return;
+    }
+  };
+  let text = recognized.text.trim();
+  if text.is_empty() {
+    // Nothing recognizable (silence, noise): not a failure, and no line is written.
+    return;
+  }
+  let entry = TranscriptEntry {
+    track_id: track_ids
+      .get(turn.track_index)
+      .cloned()
+      .unwrap_or_else(|| format!("track-{}", turn.track_index)),
+    file: turn.file.clone(),
+    speaker: turn.speaker.clone(),
+    speaker_id: turn.matched_id.clone(),
+    speaker_name: turn.matched_name.clone(),
+    speaker_score: turn.matched_score,
+    start_ms: turn.start_ms,
+    duration_ms: turn.duration_ms,
+    lang: recognized.language,
+    lang_prob: recognized.language_probability,
+    text: text.to_string(),
+  };
+  match writer.append(&entry) {
+    Ok(()) => shared.record(entry),
+    Err(error) => shared.count_dropped(&format!("could not append transcript: {error:#}")),
+  }
+}
+
+/// Production transcriber factory: resolve + verify the pinned GGUFs, then load.
+pub fn real_transcriber(
+  models_dir: &Path,
+  overrides: &ModelOverrides,
+) -> Result<Box<dyn Transcriber>> {
+  ParakeetTranscriber::open_resolved(models_dir, overrides)
+    .map(|transcriber| Box::new(transcriber) as Box<dyn Transcriber>)
+}
+
+/// Cheap start-time probe: resolves the pinned ASR GGUF path only, no hashing and no
+/// load, so the picker can say "transcription unavailable" before recording starts.
+pub fn availability_reason(models_dir: &Path, overrides: &ModelOverrides) -> Option<String> {
+  availability_reason_in(models_dir, overrides, &hf_cache_roots())
+}
+
+/// Probe with explicit Hugging Face cache roots so a test does not depend on the real
+/// download cache.
+fn availability_reason_in(
+  models_dir: &Path,
+  overrides: &ModelOverrides,
+  roots: &[PathBuf],
+) -> Option<String> {
+  match resolve_model_with_roots(&PARAKEET_ULTRA, overrides.asr.as_deref(), models_dir, roots) {
+    Ok(path) => {
+      if path
+        .metadata()
+        .is_ok_and(|meta| meta.len() != PARAKEET_ULTRA.size_bytes)
+      {
+        Some(format!(
+          "{} has the wrong size; transcription is disabled",
+          path.display()
+        ))
+      } else {
+        None
+      }
+    }
+    Err(error) => Some(format!("{error:#}")),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::pulse::{SampleFormat, SampleSpec};
+  use crate::transcribe::Transcribed;
+  use crate::wav::WavChunkWriter;
+  use anyhow::bail;
+  use std::sync::Mutex;
+  use std::time::{SystemTime, UNIX_EPOCH};
+
+  fn temp_dir(tag: &str) -> PathBuf {
+    let unique = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .map(|since| since.as_nanos())
+      .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+      "dnotetaker-transcript-{tag}-{}-{unique}",
+      std::process::id()
+    ));
+    fs::create_dir_all(&path).expect("create temp dir");
+    path
+  }
+
+  fn entry(track_id: &str, start_ms: u64, text: &str) -> TranscriptEntry {
+    TranscriptEntry {
+      track_id: track_id.to_string(),
+      file: format!("01-mic/interventions/000001_S1_{start_ms:09}ms.wav"),
+      speaker: "S1".to_string(),
+      speaker_id: None,
+      speaker_name: None,
+      speaker_score: None,
+      start_ms,
+      duration_ms: 1_000,
+      lang: Some("en".to_string()),
+      lang_prob: Some(0.9),
+      text: text.to_string(),
+    }
+  }
+
+  /// Writes an intervention-shaped WAV and returns the metadata a turn would carry.
+  fn intervention_turn(dir: &Path, name: &str, rate: u32, frames: usize) -> FinalizedTurn {
+    let spec = SampleSpec {
+      format: SampleFormat::S16Le,
+      channels: 1,
+      rate,
+    };
+    let path = dir.join(name);
+    let mut writer = WavChunkWriter::create(&path, spec).expect("create wav");
+    let mut pcm = Vec::new();
+    for index in 0..frames {
+      pcm.extend_from_slice(&((index % 500) as i16).to_le_bytes());
+    }
+    writer.write_pcm(&pcm).expect("write pcm");
+    let data_bytes = writer.finish().expect("finish wav");
+    FinalizedTurn {
+      file: format!("01-mic/interventions/{name}"),
+      path: Some(path),
+      track_index: 0,
+      speaker: "S1".to_string(),
+      start_ms: 0,
+      duration_ms: (frames as u64 * 1_000) / u64::from(rate),
+      data_bytes,
+      confidence: Some(0.8),
+      uncertain: false,
+      matched_id: Some("spk_0001".to_string()),
+      matched_name: Some("Ada Q".to_string()),
+      matched_score: Some(0.91),
+    }
+  }
+
+  #[derive(Clone, Default)]
+  struct ScriptedTranscriber {
+    texts: Arc<Mutex<Vec<String>>>,
+    seen: Arc<Mutex<Vec<usize>>>,
+  }
+
+  impl ScriptedTranscriber {
+    fn new(texts: &[&str]) -> Self {
+      Self {
+        texts: Arc::new(Mutex::new(
+          texts.iter().map(|text| text.to_string()).collect(),
+        )),
+        seen: Arc::new(Mutex::new(Vec::new())),
+      }
+    }
+  }
+
+  impl Transcriber for ScriptedTranscriber {
+    fn transcribe(&mut self, samples: &[f32]) -> Result<Transcribed> {
+      self.seen.lock().unwrap().push(samples.len());
+      let next = self.texts.lock().unwrap().remove(0);
+      if next == "__fail__" {
+        bail!("synthetic transcription failure");
+      }
+      Ok(Transcribed {
+        text: next,
+        language: Some("en".to_string()),
+        language_probability: Some(0.75),
+      })
+    }
+  }
+
+  fn fake_worker(
+    session_dir: &Path,
+    shared: Arc<TranscriptShared>,
+    texts: &[&str],
+  ) -> TranscriptWorker {
+    let scripted = ScriptedTranscriber::new(texts);
+    TranscriptWorker::start_with(shared, session_dir, vec!["01-mic".to_string()], move || {
+      Ok(Box::new(scripted) as Box<dyn Transcriber>)
+    })
+  }
+
+  #[test]
+  fn writer_creates_file_on_first_entry_and_appends_one_object_per_line() {
+    let dir = temp_dir("writer");
+    let path = transcript_path(&dir);
+    assert!(!path.exists(), "no transcript file before the first entry");
+    let mut writer = TranscriptWriter::new(&path);
+    writer
+      .append(&entry("01-mic", 0, "hello"))
+      .expect("append 1");
+    writer
+      .append(&entry("02-out", 1_000, "hola"))
+      .expect("append 2");
+    writer.sync_to_disk().expect("sync");
+    let text = fs::read_to_string(&path).expect("read back");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "one JSON object per line");
+    assert!(lines[0].starts_with('{') && lines[0].ends_with('}'));
+    assert_eq!(writer.written(), 2);
+    assert_eq!(read_transcript(&path).expect("read").len(), 2);
+  }
+
+  #[test]
+  fn reader_tolerates_missing_file_and_truncated_tail() {
+    let dir = temp_dir("reader");
+    let path = transcript_path(&dir);
+    assert!(read_transcript(&path).expect("missing file").is_empty());
+
+    fs::write(
+      &path,
+      format!(
+        "{}\n{{\"track_id\":\"01-mic\",\"file\":\"x\",\"speaker\":\"S1\",\"start_ms\":100\n",
+        serde_json::to_string(&entry("01-mic", 0, "hello")).expect("serialize")
+      ),
+    )
+    .expect("write partial transcript");
+    let entries = read_transcript(&path).expect("truncated tail tolerated");
+    assert_eq!(entries.len(), 1, "only the complete line is kept");
+    assert_eq!(entries[0].text, "hello");
+
+    // A corrupt line that is *not* the last line is a real error, not a crash tail.
+    fs::write(
+      &path,
+      format!(
+        "not json\n{}\n",
+        serde_json::to_string(&entry("01-mic", 0, "hello")).expect("serialize")
+      ),
+    )
+    .expect("write corrupt transcript");
+    assert!(
+      read_transcript(&path).is_err(),
+      "corrupt mid-file line is an error"
+    );
+  }
+
+  #[test]
+  fn entries_sort_by_time_then_track() {
+    let dir = temp_dir("sort");
+    let path = transcript_path(&dir);
+    let mut writer = TranscriptWriter::new(&path);
+    for (track, start) in [("02-out", 500u64), ("01-mic", 900), ("02-out", 500)] {
+      writer.append(&entry(track, start, "x")).expect("append");
+    }
+    let mut entries = read_transcript(&path).expect("read");
+    entries[0].start_ms = 500;
+    sort_entries(&mut entries);
+    assert_eq!(
+      entries
+        .iter()
+        .map(|entry| (entry.start_ms, entry.track_id.as_str()))
+        .collect::<Vec<_>>(),
+      vec![(500, "02-out"), (500, "02-out"), (900, "01-mic")]
+    );
+  }
+
+  #[test]
+  fn worker_writes_entries_for_queued_turns() {
+    let dir = temp_dir("worker");
+    let shared = Arc::new(TranscriptShared::new());
+    let worker = fake_worker(&dir, shared.clone(), &["hello world"]);
+    let turn = intervention_turn(&dir, "turn.wav", 48_000, 4_800);
+    let queue = worker.queue().expect("queue");
+    queue.publish(&turn);
+    drop(queue);
+    let summary = worker.shutdown();
+    assert_eq!(summary.written, 1, "{summary:?}");
+    assert_eq!(summary.dropped, 0);
+    assert_eq!(summary.path, transcript_path(&dir));
+
+    let entries = read_transcript(&transcript_path(&dir)).expect("read transcript");
+    assert_eq!(entries.len(), 1);
+    let entry = &entries[0];
+    assert_eq!(entry.track_id, "01-mic");
+    assert_eq!(entry.file, "01-mic/interventions/turn.wav");
+    assert_eq!(entry.speaker, "S1");
+    assert_eq!(entry.text, "hello world");
+    assert_eq!(entry.lang.as_deref(), Some("en"));
+    assert_eq!(entry.speaker_id.as_deref(), Some("spk_0001"));
+    assert_eq!(entry.speaker_name.as_deref(), Some("Ada Q"));
+    assert_eq!(entry.duration_ms, 100);
+    assert_eq!(entry.display_name(), "Ada Q");
+    assert_eq!(shared.written(), 1);
+    assert_eq!(shared.dropped(), 0);
+    assert!(shared.available());
+    assert_eq!(shared.snapshot().len(), 1);
+  }
+
+  #[test]
+  fn writer_rolls_back_a_partial_line_and_disables_itself() {
+    let dir = temp_dir("writer-partial");
+    let path = transcript_path(&dir);
+    let mut writer = TranscriptWriter::new(&path);
+    writer
+      .append(&entry("01-mic", 0, "first"))
+      .expect("append 1");
+    writer.fail_next_append();
+    assert!(
+      writer.append(&entry("01-mic", 1_000, "second")).is_err(),
+      "injected partial write must fail"
+    );
+    let text = fs::read_to_string(&path).expect("read back");
+    assert_eq!(
+      text.lines().count(),
+      1,
+      "the partial line was truncated away"
+    );
+    assert_eq!(read_transcript(&path).expect("still readable").len(), 1);
+    assert!(
+      writer.append(&entry("01-mic", 2_000, "third")).is_err(),
+      "the writer stays disabled after a failure"
+    );
+    assert_eq!(
+      fs::read_to_string(&path)
+        .expect("unchanged")
+        .lines()
+        .count(),
+      1
+    );
+  }
+
+  #[test]
+  fn snapshot_returns_only_the_recent_tail() {
+    let shared = Arc::new(TranscriptShared::new());
+    for index in 0..(MAX_SNAPSHOT_ENTRIES + 5) {
+      shared.record(entry("01-mic", index as u64 * 1_000, "line"));
+    }
+    let snapshot = shared.snapshot();
+    assert_eq!(snapshot.len(), TRANSCRIPT_SNAPSHOT_TAIL);
+    assert_eq!(
+      snapshot.last().expect("last").start_ms,
+      (MAX_SNAPSHOT_ENTRIES + 4) as u64 * 1_000,
+      "the newest entries are the ones kept in the live view"
+    );
+  }
+
+  #[test]
+  fn byte_accounting_stays_exact_under_concurrent_publishers() {
+    let shared = Arc::new(TranscriptShared::new());
+    let (queue, _receiver) = TranscriptQueue::new(shared.clone(), 1024, 8 * 1024 * 1024);
+    let turn = FinalizedTurn {
+      file: "x.wav".to_string(),
+      path: None,
+      track_index: 0,
+      speaker: "S1".to_string(),
+      start_ms: 0,
+      duration_ms: 1,
+      data_bytes: 1024 * 1024,
+      confidence: None,
+      uncertain: false,
+      matched_id: None,
+      matched_name: None,
+      matched_score: None,
+    };
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+      let queue = queue.clone();
+      let turn = turn.clone();
+      handles.push(std::thread::spawn(move || {
+        for _ in 0..8 {
+          queue.publish(&turn);
+        }
+      }));
+    }
+    for handle in handles {
+      handle.join().unwrap();
+    }
+    let published = 64u64;
+    let bytes = 1024u64 * 1024;
+    assert_eq!(
+      queue.queued_bytes() + shared.dropped() * bytes,
+      published * bytes,
+      "every published turn is either queued or counted as dropped, never phantom-queued"
+    );
+    assert!(
+      queue.queued_bytes() <= 8 * 1024 * 1024 + bytes,
+      "the byte bound holds apart from the one empty-queue turn"
+    );
+  }
+
+  #[test]
+  fn shutdown_budget_drops_and_counts_the_turns_it_cannot_finish() {
+    let dir = temp_dir("worker-budget");
+    let shared = Arc::new(TranscriptShared::new());
+    let worker = TranscriptWorker::start_with_budget(
+      shared.clone(),
+      &dir,
+      vec!["01-mic".to_string()],
+      Duration::from_millis(50),
+      || Ok(Box::new(SleepyTranscriber) as Box<dyn Transcriber>),
+    );
+    let queue = worker.queue().expect("queue");
+    for index in 0..6 {
+      let mut turn = intervention_turn(&dir, &format!("t{index}.wav"), 16_000, 1_600);
+      turn.start_ms = index * 1_000;
+      queue.publish(&turn);
+    }
+    drop(queue);
+    let summary = worker.shutdown();
+    assert!(summary.written >= 1, "some turns must still be written");
+    assert!(
+      summary.dropped >= 1,
+      "the budget must cut the drain short: {summary:?}"
+    );
+    assert_eq!(
+      summary.written + summary.dropped,
+      6,
+      "every queued turn is accounted for: {summary:?}"
+    );
+    assert!(
+      summary
+        .problem
+        .unwrap_or_default()
+        .contains("shutdown budget exhausted")
+    );
+  }
+
+  struct SleepyTranscriber;
+  impl Transcriber for SleepyTranscriber {
+    fn transcribe(&mut self, _samples: &[f32]) -> Result<Transcribed> {
+      std::thread::sleep(Duration::from_millis(120));
+      Ok(Transcribed {
+        text: "line".to_string(),
+        language: Some("en".to_string()),
+        language_probability: None,
+      })
+    }
+  }
+
+  #[test]
+  fn display_name_prefers_enrolled_name_then_profile_id() {
+    let mut entry = entry("01-mic", 0, "hi");
+    assert_eq!(entry.display_name(), "S1");
+    entry.speaker_id = Some("spk_0007".to_string());
+    assert_eq!(entry.display_name(), "spk_0007", "unnamed enrolled profile");
+    entry.speaker_name = Some("Ada Q".to_string());
+    assert_eq!(entry.display_name(), "Ada Q");
+  }
+
+  #[test]
+  fn worker_snapshot_is_sorted_across_tracks() {
+    let dir = temp_dir("worker-sorted");
+    let shared = Arc::new(TranscriptShared::new());
+    let worker = TranscriptWorker::start_with(
+      shared.clone(),
+      &dir,
+      vec!["01-mic".to_string(), "02-out".to_string()],
+      || Ok(Box::new(EchoTranscriber) as Box<dyn Transcriber>),
+    );
+    let queue = worker.queue().expect("queue");
+    let mut first = intervention_turn(&dir, "late.wav", 16_000, 1_600);
+    first.start_ms = 9_000;
+    first.track_index = 1;
+    let mut second = intervention_turn(&dir, "early.wav", 16_000, 1_600);
+    second.start_ms = 1_000;
+    second.track_index = 0;
+    queue.publish(&first);
+    queue.publish(&second);
+    drop(queue);
+    let summary = worker.shutdown();
+    assert_eq!(summary.written, 2);
+    let snapshot = shared.snapshot();
+    assert_eq!(
+      snapshot
+        .iter()
+        .map(|entry| (entry.start_ms, entry.track_id.as_str()))
+        .collect::<Vec<_>>(),
+      vec![(1_000, "01-mic"), (9_000, "02-out")]
+    );
+  }
+
+  struct EchoTranscriber;
+  impl Transcriber for EchoTranscriber {
+    fn transcribe(&mut self, samples: &[f32]) -> Result<Transcribed> {
+      Ok(Transcribed {
+        text: format!("samples {}", samples.len()),
+        language: Some("en".to_string()),
+        language_probability: None,
+      })
+    }
+  }
+
+  #[test]
+  fn queue_enforces_the_byte_cap_and_counts_drops() {
+    let shared = Arc::new(TranscriptShared::new());
+    let (queue, _receiver) = TranscriptQueue::new(shared.clone(), 8, 8 * 1024 * 1024);
+    let mut turn = FinalizedTurn {
+      file: "x.wav".to_string(),
+      path: None,
+      track_index: 0,
+      speaker: "S1".to_string(),
+      start_ms: 0,
+      duration_ms: 1,
+      data_bytes: 4 * 1024 * 1024,
+      confidence: None,
+      uncertain: false,
+      matched_id: None,
+      matched_name: None,
+      matched_score: None,
+    };
+    queue.publish(&turn); // empty queue: admitted even though it is half the target
+    turn.start_ms = 1;
+    queue.publish(&turn); // now 8 MiB queued, still within the target
+    assert_eq!(queue.queued_bytes(), 8 * 1024 * 1024);
+    turn.start_ms = 2;
+    queue.publish(&turn); // over the cap: dropped
+    assert_eq!(shared.dropped(), 1);
+    assert!(
+      shared
+        .problem()
+        .unwrap_or_default()
+        .contains("byte cap reached")
+    );
+    assert_eq!(
+      queue.queued_bytes(),
+      8 * 1024 * 1024,
+      "dropped turn is not queued"
+    );
+  }
+
+  #[test]
+  fn queue_counts_full_channel_drops() {
+    let shared = Arc::new(TranscriptShared::new());
+    let (queue, _receiver) = TranscriptQueue::new(shared.clone(), 1, TRANSCRIPT_QUEUE_TARGET_BYTES);
+    let turn = FinalizedTurn {
+      file: "x.wav".to_string(),
+      path: None,
+      track_index: 0,
+      speaker: "S1".to_string(),
+      start_ms: 0,
+      duration_ms: 1,
+      data_bytes: 1024,
+      confidence: None,
+      uncertain: false,
+      matched_id: None,
+      matched_name: None,
+      matched_score: None,
+    };
+    queue.publish(&turn);
+    queue.publish(&turn);
+    assert_eq!(
+      queue.queued_bytes(),
+      1024,
+      "the second turn never entered the queue"
+    );
+    assert_eq!(shared.dropped(), 1);
+    assert!(shared.problem().unwrap_or_default().contains("queue full"));
+  }
+
+  #[test]
+  fn publishing_after_close_is_refused_and_counted() {
+    let shared = Arc::new(TranscriptShared::new());
+    let (queue, _receiver) = TranscriptQueue::new(shared.clone(), 8, TRANSCRIPT_QUEUE_TARGET_BYTES);
+    let turn = FinalizedTurn {
+      file: "x.wav".to_string(),
+      path: None,
+      track_index: 0,
+      speaker: "S1".to_string(),
+      start_ms: 0,
+      duration_ms: 1,
+      data_bytes: 1024,
+      confidence: None,
+      uncertain: false,
+      matched_id: None,
+      matched_name: None,
+      matched_score: None,
+    };
+    queue.publish(&turn);
+    assert_eq!(queue.queued_bytes(), 1024);
+    queue.close();
+    queue.publish(&turn);
+    assert_eq!(shared.dropped(), 1, "a closed queue refuses new turns");
+    assert_eq!(
+      queue.queued_bytes(),
+      1024,
+      "the refused turn did not reserve bytes"
+    );
+    assert!(
+      shared
+        .problem()
+        .unwrap_or_default()
+        .contains("shutting down"),
+      "{:?}",
+      shared.problem()
+    );
+  }
+
+  #[test]
+  fn worker_drops_empty_transcripts_without_a_problem() {
+    let dir = temp_dir("worker-empty");
+    let shared = Arc::new(TranscriptShared::new());
+    let worker = fake_worker(&dir, shared.clone(), &["   "]);
+    let queue = worker.queue().expect("queue");
+    queue.publish(&intervention_turn(&dir, "quiet.wav", 16_000, 1_600));
+    drop(queue);
+    let summary = worker.shutdown();
+    assert_eq!(summary.written, 0);
+    assert_eq!(summary.dropped, 0, "nothing recognizable is not a failure");
+    assert!(summary.problem.is_none());
+    assert!(
+      !transcript_path(&dir).exists(),
+      "no transcript file is created for an empty transcript"
+    );
+  }
+
+  #[test]
+  fn worker_reports_read_failures_and_keeps_running() {
+    let dir = temp_dir("worker-badpath");
+    let shared = Arc::new(TranscriptShared::new());
+    let worker = fake_worker(&dir, shared.clone(), &["still works"]);
+    let queue = worker.queue().expect("queue");
+    let mut missing = intervention_turn(&dir, "gone.wav", 16_000, 1_600);
+    missing.path = Some(dir.join("does-not-exist.wav"));
+    queue.publish(&missing);
+    queue.publish(&intervention_turn(&dir, "present.wav", 16_000, 1_600));
+    drop(queue);
+    let summary = worker.shutdown();
+    assert_eq!(
+      summary.dropped, 1,
+      "the unreadable turn is counted as dropped"
+    );
+    assert_eq!(summary.written, 1, "the worker kept going");
+    assert!(
+      summary
+        .problem
+        .unwrap_or_default()
+        .contains("could not read")
+    );
+  }
+
+  #[test]
+  fn transcription_failure_is_reported_not_fatal() {
+    let dir = temp_dir("worker-fail");
+    let shared = Arc::new(TranscriptShared::new());
+    let worker = fake_worker(&dir, shared.clone(), &["__fail__", "recovered"]);
+    let queue = worker.queue().expect("queue");
+    queue.publish(&intervention_turn(&dir, "a.wav", 16_000, 1_600));
+    queue.publish(&intervention_turn(&dir, "b.wav", 16_000, 1_600));
+    drop(queue);
+    let summary = worker.shutdown();
+    assert_eq!(summary.dropped, 1);
+    assert_eq!(summary.written, 1);
+    assert!(
+      summary
+        .problem
+        .unwrap_or_default()
+        .contains("transcription failed")
+    );
+  }
+
+  #[test]
+  fn factory_failure_disables_transcription_with_a_warning() {
+    let dir = temp_dir("worker-nomodel");
+    let shared = Arc::new(TranscriptShared::new());
+    let worker = TranscriptWorker::start_with(shared.clone(), &dir, Vec::new(), || {
+      Err(anyhow!("no parakeet-ultra-Q8_0.gguf model found"))
+    });
+    let queue = worker.queue().expect("queue");
+    queue.publish(&intervention_turn(&dir, "a.wav", 16_000, 1_600));
+    drop(queue);
+    let summary = worker.shutdown();
+    assert!(!shared.available(), "transcription is off for the session");
+    assert_eq!(summary.written, 0);
+    assert_eq!(
+      summary.dropped, 1,
+      "a turn the disabled worker could not recognize is still accounted for"
+    );
+    assert!(
+      summary
+        .problem
+        .unwrap_or_default()
+        .contains("transcription disabled")
+    );
+  }
+
+  #[test]
+  fn availability_probe_reports_a_missing_pinned_model() {
+    let dir = temp_dir("availability");
+    let no_cache: [PathBuf; 0] = [];
+    let reason = availability_reason_in(&dir, &ModelOverrides::default(), &no_cache)
+      .expect("no model in an empty models dir");
+    assert!(reason.contains(PARAKEET_ULTRA.filename), "{reason}");
+
+    let models = dir.join("models");
+    fs::create_dir_all(&models).expect("models dir");
+    fs::write(models.join(PARAKEET_ULTRA.filename), b"wrong size").expect("write stub");
+    let reason = availability_reason_in(&models, &ModelOverrides::default(), &no_cache)
+      .expect("stub has the wrong size");
+    assert!(reason.contains("wrong size"), "{reason}");
+
+    // A correctly sized override satisfies the probe (sparse file, no 740 MB write).
+    let good = dir.join("explicit.gguf");
+    let file = fs::File::create(&good).expect("create sparse stub");
+    file.set_len(PARAKEET_ULTRA.size_bytes).expect("size stub");
+    let overrides = ModelOverrides {
+      asr: Some(good),
+      langid: None,
+    };
+    assert_eq!(availability_reason_in(&dir, &overrides, &no_cache), None);
+    // The real probe on this machine resolves the pinned model from the download cache.
+    assert_eq!(availability_reason(&dir, &ModelOverrides::default()), None);
+  }
+
+  #[test]
+  fn conversion_and_queue_are_bounded_by_the_asr_input_cap() {
+    // A turn whose audio is longer than the ASR input cap must be refused by the
+    // conversion, counted, and never allocated.
+    let dir = temp_dir("cap");
+    let shared = Arc::new(TranscriptShared::new());
+    let worker = fake_worker(&dir, shared.clone(), &["unused"]);
+    let spec = SampleSpec {
+      format: SampleFormat::S16Le,
+      channels: 1,
+      rate: 1,
+    };
+    let path = dir.join("huge.wav");
+    {
+      let mut writer = WavChunkWriter::create(&path, spec).expect("create wav");
+      writer
+        .write_pcm(&vec![0u8; (10 * 60 * 1_000 + 1) * 2])
+        .expect("write pcm");
+      writer.finish().expect("finish");
+    }
+    let mut turn = intervention_turn(&dir, "small.wav", 16_000, 16);
+    turn.path = Some(path);
+    let queue = worker.queue().expect("queue");
+    queue.publish(&turn);
+    drop(queue);
+    let summary = worker.shutdown();
+    assert_eq!(summary.dropped, 1, "over-long turn is dropped");
+    assert!(
+      summary
+        .problem
+        .unwrap_or_default()
+        .contains("ASR input cap")
+    );
+  }
+}

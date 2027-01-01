@@ -121,7 +121,7 @@ impl VadConfig {
   }
 }
 
-fn decode_sample(format: SampleFormat, bytes: &[u8]) -> f64 {
+pub(crate) fn decode_sample(format: SampleFormat, bytes: &[u8]) -> f64 {
   match format {
     SampleFormat::S16Le => i16::from_le_bytes([bytes[0], bytes[1]]) as f64 / 32_768.0,
     SampleFormat::S24Le => {

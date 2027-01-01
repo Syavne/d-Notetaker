@@ -7,6 +7,9 @@
 # Downloaded model asset
 /models/
 
+# Copied STT-TTS enrolled speaker store snapshot (real names; never commit)
+/speakers/
+
 # Local plans and evidence scratch
 .omo/
 

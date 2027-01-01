@@ -3,6 +3,7 @@ use d_notetaker::pulse::{
   DeviceKind, Pulse, SampleFormat, SampleSpec, VIRTUAL_SINK_NAME, VirtualSink,
 };
 use d_notetaker::recorder::Recorder;
+use d_notetaker::transcript::read_transcript;
 use d_notetaker::vad::{VadConfig, rms_dbfs};
 use d_notetaker::wav::WavChunkWriter;
 use std::f32::consts::PI;
@@ -265,5 +266,100 @@ fn live_virtual_sink_and_tone_capture() {
   }
 
   drop(recorder);
+
+  // End-to-end transcription gate: real speech played through the isolated sink must
+  // produce at least one non-empty `transcript.jsonl` line, proving the whole chain
+  // VAD -> diarizer -> finalized intervention -> transcript worker -> crash-safe file.
+  if std::path::Path::new("models/nemo_en_titanet_small.onnx").is_file() {
+    let speech_fixture =
+      std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/asr/en-meeting.wav");
+    assert!(
+      speech_fixture.is_file(),
+      "missing ASR fixture {speech_fixture:?}"
+    );
+    let mut speech = Recorder::start(
+      &work_root.join("notes-speech"),
+      std::slice::from_ref(&test_device),
+    )
+    .expect("start second recorder session for the transcript phase");
+    sleep(Duration::from_millis(300));
+    let speech_status = Command::new("paplay")
+      .arg(format!("--device={test_sink_name}"))
+      .arg(&speech_fixture)
+      .status()
+      .expect("run paplay speech");
+    assert!(
+      speech_status.success(),
+      "paplay speech failed with {speech_status}"
+    );
+    // Past the 700 ms silence gate so the turn is finalized and published before stop.
+    sleep(Duration::from_millis(1_200));
+    speech.stop().expect("stop transcript session cleanly");
+
+    assert!(
+      speech.transcription_enabled(),
+      "transcript worker should run when live splitting and the pinned ASR model are        available: {:?}",
+      speech.notes()
+    );
+    let speech_track = &speech.manifest().snapshot().tracks[0];
+    assert_eq!(
+      speech_track.chunks.len(),
+      1,
+      "speech should produce exactly one chunk"
+    );
+    assert!(
+      !speech_track.interventions.is_empty(),
+      "speech should produce a live speaker intervention"
+    );
+
+    let transcript_path = speech.transcript_path();
+    assert_eq!(
+      transcript_path,
+      speech.session_dir().join("transcript.jsonl"),
+      "transcript.jsonl lives in the session directory"
+    );
+    let transcript = read_transcript(&transcript_path).expect("read transcript.jsonl");
+    assert!(
+      !transcript.is_empty(),
+      "expected at least one transcript line, notes: {:?}",
+      speech.notes()
+    );
+    let summary = speech
+      .transcript_summary()
+      .expect("transcript summary after stop");
+    assert_eq!(summary.written as usize, transcript.len());
+    assert_eq!(
+      summary.dropped, 0,
+      "no transcript turn may be dropped: {summary:?}"
+    );
+    assert_eq!(summary.problem, None, "{summary:?}");
+
+    let line = &transcript[0];
+    assert!(
+      !line.text.trim().is_empty(),
+      "transcript text must not be empty: {line:?}"
+    );
+    assert!(
+      line.text.to_lowercase().contains("meeting"),
+      "transcribed speech should be recognizable, got {:?}",
+      line.text
+    );
+    assert_eq!(line.track_id, speech_track.id);
+    assert!(!line.file.is_empty());
+    assert!(line.duration_ms > 0);
+    assert!(
+      matches!(line.speaker.as_str(), "S1" | "U"),
+      "unexpected speaker label {}",
+      line.speaker
+    );
+    let raw = fs::read_to_string(&transcript_path).expect("raw transcript bytes");
+    assert_eq!(
+      raw.lines().count(),
+      transcript.len(),
+      "transcript.jsonl must hold one JSON object per line"
+    );
+    drop(speech);
+  }
+
   let _ = fs::remove_dir_all(&work_root);
 }

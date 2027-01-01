@@ -10,6 +10,9 @@ crossterm = "0.29.0"
 ratatui = "0.30.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.158"
-sherpa-onnx = "2.0.4"
+sha2 = "0.11.1"
+sherpa-onnx = "=2.0.4"
 signal-hook = "0.3.18"
-webrtc-vad = "0.4.0"
+transcribe-cpp = { version = "=0.6.0", default-features = false }
+webrtc-vad = "=0.4.0"
+zip = { version = "=9.10.1", default-features = false }

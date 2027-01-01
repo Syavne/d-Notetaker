@@ -1,0 +1,43 @@
+{
+  "description": "Synthetic TTS fixtures for the d-Notetaker live transcription gate, stored as 16 kHz mono s16le WAV. No private call audio.",
+  "provenance": "Transcoded from STT-TTS tests/fixtures/transcribe-cpp/*.flac with `ffmpeg -ar 16000 -ac 1 -c:a pcm_s16le`. Original synthesis: English via ffmpeg flite filter (voice slt), Spanish via Piper TTS (es_ES-davefx-medium).",
+  "consent": "synthetic speech only; no human recording copied from the private corpus",
+  "backend": "transcribe-cpp 0.6.0, parakeet-ultra-Q8_0.gguf (sha256 007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59), lang-id-voxlingua107-ecapa-Q8_0.gguf (sha256 063e6cb0af3d53085fc7d68356dfde5ecee2ffa7bc79855f7e4ff930081bfe3a)",
+  "expected_text_source": "STT-TTS tests/fixtures/transcribe-cpp/manifest.json; the same strings were produced verbatim by that backend and re-confirmed by the d-notetaker spike",
+  "fixtures": [
+    {
+      "file": "en-meeting.wav",
+      "sha256": "d5e9320deae411efac55991f84aacf400e68ba79e63ade18bf78dbc6f4749078",
+      "size_bytes": 110798,
+      "frames": 55360,
+      "sample_rate": 16000,
+      "channels": 1,
+      "sample_format": "s16le",
+      "duration_s": 3.46,
+      "language": "en",
+      "expected_text": "Please confirm the meeting tomorrow at ten in the morning.",
+      "derived_from": {
+        "file": "en-meeting.flac",
+        "sha256": "04764a83796ad327dc867ccafebddc147eea373d02362faa5783f19b373e2efd",
+        "engine": "ffmpeg flite filter (libflite), voice slt"
+      }
+    },
+    {
+      "file": "es-meeting.wav",
+      "sha256": "e45a4bc264167e8784cc64ec51300e1ebeb66a4d4e8a4d977be7401153bcd2ab",
+      "size_bytes": 91472,
+      "frames": 45697,
+      "sample_rate": 16000,
+      "channels": 1,
+      "sample_format": "s16le",
+      "duration_s": 2.856063,
+      "language": "es",
+      "expected_text": "Confirma la reunión de mañana a las 10 en la oficina.",
+      "derived_from": {
+        "file": "es-meeting.flac",
+        "sha256": "b8c9b756a640b5e668dc2b9a0f232c660bb9a20642af8c6b85aa462be40f22b1",
+        "engine": "Piper TTS, voice es_ES-davefx-medium (source text said 'diez', the model voiced it as '10')"
+      }
+    }
+  ]
+}
