@@ -179,13 +179,57 @@ fn default_stamp_dir() -> Option<PathBuf> {
   std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache/d-notetaker/model-checks"))
 }
 
-/// Stamp file identity is path + size + mtime, so replacing or editing a model file
-/// invalidates the cached hash instead of trusting a stale stamp.
+/// Bytes read from each end for the stamp fingerprint. The fingerprint is not the security
+/// boundary (the pinned sha256 is): it stops a *stale* stamp from vouching for a model
+/// swapped in at the same path while keeping the same size and mtime.
+const FINGERPRINT_EDGE_BYTES: u64 = 64 * 1024;
+
+fn hex_digest(bytes: impl AsRef<[u8]>) -> String {
+  bytes
+    .as_ref()
+    .iter()
+    .map(|byte| format!("{byte:02x}"))
+    .collect()
+}
+
+/// sha256 over the first and last [`FINGERPRINT_EDGE_BYTES`] of a file: cheap enough to do
+/// on every start, enough to notice a whole-file replacement.
+fn content_fingerprint(path: &Path) -> Result<String> {
+  use std::io::Seek;
+  let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+  let len = file
+    .metadata()
+    .with_context(|| format!("stat {}", path.display()))?
+    .len();
+  let edge = FINGERPRINT_EDGE_BYTES.min(len) as usize;
+  let mut hasher = Sha256::new();
+  let mut buffer = vec![0u8; edge];
+  file
+    .read_exact(&mut buffer)
+    .with_context(|| format!("read head of {}", path.display()))?;
+  hasher.update(&buffer);
+  if len > FINGERPRINT_EDGE_BYTES {
+    let tail = FINGERPRINT_EDGE_BYTES.min(len - edge as u64) as usize;
+    file
+      .seek(std::io::SeekFrom::End(-(tail as i64)))
+      .with_context(|| format!("seek tail of {}", path.display()))?;
+    buffer.truncate(tail);
+    file
+      .read_exact(&mut buffer)
+      .with_context(|| format!("read tail of {}", path.display()))?;
+    hasher.update(&buffer);
+  }
+  Ok(hex_digest(hasher.finalize()))
+}
+
+/// Stamp file identity is path + size + mtime + content fingerprint, so replacing or
+/// editing a model file invalidates the cached hash instead of trusting a stale stamp.
 fn stamp_file(
   stamp_dir: Option<&Path>,
   path: &Path,
   size_bytes: u64,
   mtime: SystemTime,
+  fingerprint: &str,
 ) -> Option<PathBuf> {
   let dir = stamp_dir?;
   let mtime_secs = mtime
@@ -204,7 +248,9 @@ fn stamp_file(
     .take(8)
     .map(|byte| format!("{byte:02x}"))
     .collect();
-  Some(dir.join(format!("{stem}-{size_bytes}-{mtime_secs}-{key}.sha256")))
+  Some(dir.join(format!(
+    "{stem}-{size_bytes}-{mtime_secs}-{fingerprint}-{key}.sha256"
+  )))
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
@@ -220,17 +266,12 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     }
     hasher.update(&buffer[..read]);
   }
-  Ok(
-    hasher
-      .finalize()
-      .iter()
-      .map(|byte| format!("{byte:02x}"))
-      .collect::<String>(),
-  )
+  Ok(hex_digest(hasher.finalize()))
 }
 
-/// Size is checked always (cheap); the sha256 is computed once per path+size+mtime
-/// and cached in a stamp file, so a 740 MB hash never stalls `Recorder::start`.
+/// Size is checked always (cheap); the sha256 is computed once per
+/// path + size + mtime + head/tail content fingerprint and cached in a stamp file, so a
+/// 740 MB hash never stalls `Recorder::start` while a swapped file still re-hashes.
 pub fn verify_model(path: &Path, spec: &GgufSpec) -> Result<()> {
   verify_size_and_hash(
     path,
@@ -255,7 +296,10 @@ fn verify_size_and_hash(
     size_bytes
   );
   let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-  let stamp = stamp_file(stamp_dir, path, meta.len(), mtime);
+  // The head/tail fingerprint is part of the stamp key because mtime and size alone can be
+  // preserved by a replacement file; a stale stamp must not vouch for one.
+  let fingerprint = content_fingerprint(path)?;
+  let stamp = stamp_file(stamp_dir, path, meta.len(), mtime, &fingerprint);
   if let Some(stamp) = &stamp
     && let Ok(text) = fs::read_to_string(stamp)
     && text.trim() == expected_sha256
@@ -724,13 +768,14 @@ mod tests {
   fn stamp_key_changes_with_path_size_or_mtime() {
     let dir = temp_dir("stamp-key");
     let path = dir.join("model.gguf");
-    let base = stamp_file(Some(&dir), &path, 10, SystemTime::UNIX_EPOCH).expect("stamp");
-    let bigger = stamp_file(Some(&dir), &path, 11, SystemTime::UNIX_EPOCH).expect("stamp");
+    let base = stamp_file(Some(&dir), &path, 10, SystemTime::UNIX_EPOCH, "fp").expect("stamp");
+    let bigger = stamp_file(Some(&dir), &path, 11, SystemTime::UNIX_EPOCH, "fp").expect("stamp");
     let later = stamp_file(
       Some(&dir),
       &path,
       10,
       SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10),
+      "fp",
     )
     .expect("stamp");
     let other = stamp_file(
@@ -738,16 +783,59 @@ mod tests {
       &dir.join("other.gguf"),
       10,
       SystemTime::UNIX_EPOCH,
+      "fp",
     )
     .expect("stamp");
+    let replaced =
+      stamp_file(Some(&dir), &path, 10, SystemTime::UNIX_EPOCH, "other").expect("stamp");
     assert_eq!(
       base,
-      stamp_file(Some(&dir), &path, 10, SystemTime::UNIX_EPOCH).expect("stamp")
+      stamp_file(Some(&dir), &path, 10, SystemTime::UNIX_EPOCH, "fp").expect("stamp")
     );
     assert_ne!(base, bigger);
     assert_ne!(base, later);
     assert_ne!(base, other);
-    assert!(stamp_file(None, &path, 10, SystemTime::UNIX_EPOCH).is_none());
+    assert_ne!(
+      base, replaced,
+      "same path, size and mtime but different content must not reuse the stamp"
+    );
+    assert!(stamp_file(None, &path, 10, SystemTime::UNIX_EPOCH, "fp").is_none());
+  }
+
+  #[test]
+  fn content_fingerprint_invalidates_a_same_size_replacement() {
+    let dir = temp_dir("fingerprint");
+    let path = dir.join("model.gguf");
+    let stamp_dir = dir.join("stamps");
+    let original: Vec<u8> = (0..4_000).map(|index| (index % 251) as u8).collect();
+    fs::write(&path, &original).expect("write model");
+    let expected = sha256_file(&path).expect("hash");
+    verify_size_and_hash(&path, original.len() as u64, &expected, Some(&stamp_dir))
+      .expect("first verify hashes the model and writes a stamp");
+    let stamped = content_fingerprint(&path).expect("fingerprint");
+
+    // Same path and same size: only the content fingerprint separates the two files, so the
+    // stamp written for the original can never be looked up for the replacement.
+    let mut swapped = original.clone();
+    swapped[0] ^= 0xff;
+    fs::write(&path, &swapped).expect("replace model");
+    assert_eq!(
+      fs::metadata(&path).expect("size").len(),
+      original.len() as u64,
+      "the replacement keeps the same size"
+    );
+    assert_ne!(
+      content_fingerprint(&path).expect("fingerprint of the replacement"),
+      stamped,
+      "a swapped model must change the stamp key"
+    );
+    let error = verify_size_and_hash(&path, original.len() as u64, &expected, Some(&stamp_dir))
+      .expect_err("the old stamp must not vouch for the replacement");
+    assert!(
+      format!("{error:#}").contains("has sha256"),
+      "chain: {error:#}"
+    );
+    assert!(content_fingerprint(&dir.join("absent.gguf")).is_err());
   }
 
   #[test]

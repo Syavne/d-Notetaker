@@ -181,7 +181,7 @@ fn migrated_speaker_store_matches_clusters_and_reports_margins() {
     }
   }
   println!(
-    "production_band windows={windows} worst_self={worst_self_production:.4}      best_non_match={best_cross_production:.4} threshold={MATCH_THRESHOLD}"
+    "production_band windows={windows} worst_self={worst_self_production:.4} best_non_match={best_cross_production:.4} threshold={MATCH_THRESHOLD}"
   );
   assert!(
     best_cross_production < worst_self_production,

@@ -8,7 +8,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 use signal_hook::SigId;
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
@@ -37,15 +37,30 @@ struct RecordingSnapshot {
   transcript: Vec<TranscriptEntry>,
   transcript_dropped: u64,
   transcript_problem: Option<String>,
+  /// Start-time status lines (`Recorder::notes`): live splitting, speaker-store hashes,
+  /// and the reason transcription is off. Rendered instead of being dropped on the floor.
+  notes: Vec<String>,
 }
 
 /// Post-stop transcript review screen state: the transcript file read once, grouped
-/// per-track display lines, and a scroll position in display rows.
+/// per-track logical lines, pre-wrapped into the display rows the pane actually renders,
+/// and a scroll offset in display rows.
 struct ReviewState {
   session_dir: PathBuf,
   transcript_file: PathBuf,
   tracks: Vec<String>,
+  /// Start-time notes carried over from the session that just ended.
+  notes: Vec<String>,
   lines: Vec<String>,
+  /// `lines` wrapped to the measured pane width. The paragraph is rendered without its own
+  /// wrapping so a scroll offset in this list is exactly one terminal row per entry:
+  /// `Paragraph::scroll` with `Wrap` offsets rendered rows, not logical lines, so a
+  /// logical-line offset can never reach the tail of a wrapped transcript.
+  rows: Vec<String>,
+  /// Row index where each logical line begins; `↑`/`↓` and paging snap to these.
+  row_starts: Vec<usize>,
+  /// Inner width `rows` were wrapped at; 0 until the first render measures the pane.
+  width: usize,
   entries: usize,
   scroll: usize,
   page: usize,
@@ -60,6 +75,7 @@ impl ReviewState {
     session_dir: PathBuf,
     transcript_file: PathBuf,
     tracks: Vec<String>,
+    notes: Vec<String>,
     dropped: u64,
     problem: Option<String>,
     stop_message: String,
@@ -74,7 +90,11 @@ impl ReviewState {
       session_dir,
       transcript_file,
       tracks,
+      notes,
       lines,
+      rows: Vec::new(),
+      row_starts: Vec::new(),
+      width: 0,
       entries: count,
       scroll: 0,
       page: REVIEW_PAGE_FALLBACK,
@@ -85,21 +105,83 @@ impl ReviewState {
     }
   }
 
-  fn max_scroll(&self) -> usize {
-    self.lines.len().saturating_sub(1)
+  /// Measures the pane: re-wraps only when the width changed (a terminal resize) and then
+  /// re-snaps the scroll offset, so a resize never leaves the offset past the last row.
+  fn measure(&mut self, inner_width: usize, inner_height: usize) {
+    let width = inner_width.max(20);
+    if self.width != width {
+      let (rows, row_starts) = wrap_display_rows(&self.lines, width);
+      self.rows = rows;
+      self.row_starts = row_starts;
+      self.width = width;
+    }
+    self.page = inner_height.max(1);
+    self.clamp_scroll();
+  }
+
+  /// Last offset that still fills the pane with rendered rows.
+  fn last_page(&self) -> usize {
+    self.rows.len().saturating_sub(self.page.max(1))
+  }
+
+  /// Snaps a requested row down to the start of a logical line and never past the last
+  /// page, so paging never shows a partial line at the top or blank rows at the bottom.
+  fn snap(&self, row: usize) -> usize {
+    let limit = self.last_page().min(row);
+    self
+      .row_starts
+      .iter()
+      .copied()
+      .take_while(|start| *start <= limit)
+      .last()
+      .unwrap_or(0)
   }
 
   fn clamp_scroll(&mut self) {
-    self.scroll = self.scroll.min(self.max_scroll());
+    self.scroll = self.snap(self.scroll);
   }
 
-  fn scroll_by(&mut self, delta: isize) {
-    let next = self.scroll as isize + delta;
-    self.scroll = next.clamp(0, self.max_scroll() as isize) as usize;
+  /// `↑`/`↓`: one transcript line, however many rows it wrapped into.
+  fn scroll_line(&mut self, delta: isize) {
+    if delta > 0 {
+      let next = self
+        .row_starts
+        .iter()
+        .copied()
+        .find(|start| *start > self.scroll)
+        .unwrap_or(self.scroll);
+      self.scroll = self.snap(next);
+    } else {
+      self.scroll = self
+        .row_starts
+        .iter()
+        .copied()
+        .take_while(|start| *start < self.scroll)
+        .last()
+        .unwrap_or(0);
+    }
   }
 
+  /// `PgUp`/`PgDn`: one pane height, snapped to a line start.
+  fn scroll_page(&mut self, delta: isize) {
+    let target = self.scroll as isize + delta * self.page.max(1) as isize;
+    self.scroll = if target < 0 {
+      0
+    } else {
+      self.snap(target as usize)
+    };
+  }
+
+  /// `End`: the very last rendered row, even when that puts a wrapped continuation row on
+  /// the first line. The newest turns are the point of the screen, so tail visibility wins
+  /// over line snapping here.
   fn scroll_to_end(&mut self) {
-    self.scroll = self.max_scroll();
+    self.scroll = self.last_page();
+  }
+
+  /// One status line for the notes area, empty when the session had no notes.
+  fn notes_line(&self) -> String {
+    self.notes.join(" · ")
   }
 }
 
@@ -144,6 +226,59 @@ fn build_review_lines(tracks: &[String], entries: &[TranscriptEntry]) -> Vec<Str
     }
   }
   lines
+}
+
+/// Greedy word wrap of review lines into display rows no wider than `width`, returning the
+/// rows plus the row each logical line starts on. The review screen renders these rows
+/// directly (no widget wrapping), which is what keeps `↑`/`↓`, paging and `End` honest when
+/// transcript sentences are longer than the terminal.
+fn wrap_display_rows(lines: &[String], width: usize) -> (Vec<String>, Vec<usize>) {
+  let width = width.max(1);
+  let mut rows: Vec<String> = Vec::new();
+  let mut starts: Vec<usize> = Vec::with_capacity(lines.len());
+  for line in lines {
+    starts.push(rows.len());
+    let mut current = String::new();
+    for word in line.split_whitespace() {
+      let joined = if current.is_empty() {
+        word.to_string()
+      } else {
+        format!("{current} {word}")
+      };
+      if joined.chars().count() <= width {
+        current = joined;
+        continue;
+      }
+      if !current.is_empty() {
+        rows.push(std::mem::take(&mut current));
+      }
+      // A single word wider than the pane is hard-split so it still reaches the screen.
+      let mut rest = word.to_string();
+      while rest.chars().count() > width {
+        rows.push(rest.chars().take(width).collect());
+        rest = rest.chars().skip(width).collect();
+      }
+      current = rest;
+    }
+    if current.is_empty() {
+      rows.push(String::new());
+    } else {
+      rows.push(current);
+    }
+  }
+  (rows, starts)
+}
+
+/// Why transcription is off for this session: the recorder's own note when it has one
+/// (missing pinned GGUF, live splitting off), otherwise the generic hint.
+fn transcript_off_reason(notes: &[String]) -> String {
+  notes
+    .iter()
+    .find_map(|note| note.strip_prefix("transcript off: "))
+    .map(str::to_string)
+    .unwrap_or_else(|| {
+      "needs live speaker splitting and the pinned parakeet-ultra model".to_string()
+    })
 }
 
 /// Dropped-line and problem warning shared by the live pane and the review screen.
@@ -356,6 +491,7 @@ impl App {
       .collect();
     let transcript_file = recorder.transcript_path();
     let transcription_on = recorder.transcription_enabled();
+    let notes: Vec<String> = recorder.notes().to_vec();
     let mut message = match recorder.stop() {
       Ok(()) => format!("Recording saved to {}", session_dir.display()),
       Err(error) => format!("Stopped with errors ({}): {error:#}", session_dir.display()),
@@ -377,6 +513,7 @@ impl App {
       session_dir,
       transcript_file,
       tracks,
+      notes,
       dropped,
       problem,
       message,
@@ -419,10 +556,10 @@ impl App {
       }
       if let Mode::Review(state) = &mut self.mode {
         match key.code {
-          KeyCode::Up => state.scroll_by(-1),
-          KeyCode::Down => state.scroll_by(1),
-          KeyCode::PageUp => state.scroll_by(-(state.page.max(1) as isize)),
-          KeyCode::PageDown => state.scroll_by(state.page.max(1) as isize),
+          KeyCode::Up => state.scroll_line(-1),
+          KeyCode::Down => state.scroll_line(1),
+          KeyCode::PageUp => state.scroll_page(-1),
+          KeyCode::PageDown => state.scroll_page(1),
           KeyCode::Home => state.scroll = 0,
           KeyCode::End => state.scroll_to_end(),
           _ => {}
@@ -588,13 +725,23 @@ impl App {
     }
 
     let checkbox_marker = if self.live_split { "[x]" } else { "[ ]" };
-    let checkbox_text =
-      format!(" {checkbox_marker} Live speaker splitting (intervention files + raw chunks backup)");
+    // AGENTS.md: the checkbox keeps saying why splitting (and therefore transcription and
+    // names) is unavailable after a start failed to load the speaker model.
+    let checkbox_text = format!(
+      " {checkbox_marker} Live speaker splitting (intervention files + raw chunks backup){}",
+      if self.live_split_unavailable {
+        "  (model unavailable)"
+      } else {
+        ""
+      }
+    );
     let checkbox_style = if self.focus == PickerFocus::LiveSplit {
       Style::default()
         .bg(Color::Blue)
         .fg(Color::White)
         .add_modifier(Modifier::BOLD)
+    } else if self.live_split_unavailable {
+      Style::default().fg(Color::Red)
     } else if self.live_split {
       Style::default().fg(Color::Green)
     } else {
@@ -646,7 +793,7 @@ impl App {
     };
     frame.render_widget(
       Paragraph::new(format!(
-        "Sources locked — stopping finalizes chunks · Live speaker splitting: {live_label} ·          Transcript: {transcript_label}"
+        "Sources locked — stopping finalizes chunks · Live speaker splitting: {live_label} · Transcript: {transcript_label}"
       ))
       .style(Style::default().fg(Color::DarkGray)),
       info_area,
@@ -716,8 +863,13 @@ impl App {
       )));
     }
     if !snapshot.transcript_available {
+      // Prefer the recorder's own reason (missing pinned model, live splitting off) over
+      // the generic hint so the operator learns what to install.
       transcript_lines.push(Line::from(Span::styled(
-        "Transcription off: needs live speaker splitting and the pinned parakeet-ultra model",
+        format!(
+          "Transcription off: {}",
+          transcript_off_reason(&snapshot.notes)
+        ),
         Style::default().fg(Color::DarkGray),
       )));
     }
@@ -766,6 +918,7 @@ impl App {
             .unwrap_or_default(),
           transcript_dropped: shared.as_ref().map(|shared| shared.dropped()).unwrap_or(0),
           transcript_problem: shared.as_ref().and_then(|shared| shared.problem()),
+          notes: recorder.notes().to_vec(),
         })
       }
     };
@@ -776,9 +929,22 @@ impl App {
   }
 
   fn render_review(&mut self, frame: &mut Frame) {
-    let [header_area, info_area, main_area, message_area, footer_area] = Layout::vertical([
+    // The notes row only costs a line when the session actually produced notes.
+    let notes_rows = match &self.mode {
+      Mode::Review(state) if !state.notes.is_empty() => 1,
+      _ => 0,
+    };
+    let [
+      header_area,
+      info_area,
+      notes_area,
+      main_area,
+      message_area,
+      footer_area,
+    ] = Layout::vertical([
       Constraint::Length(1),
       Constraint::Length(1),
+      Constraint::Length(notes_rows),
       Constraint::Min(3),
       Constraint::Length(1),
       Constraint::Length(1),
@@ -786,8 +952,10 @@ impl App {
     .areas(frame.area());
     let message = self.message.clone();
     if let Mode::Review(state) = &mut self.mode {
-      state.page = (main_area.height as usize).saturating_sub(2).max(1);
-      state.clamp_scroll();
+      state.measure(
+        (main_area.width as usize).saturating_sub(2),
+        (main_area.height as usize).saturating_sub(2),
+      );
       let header = Line::from(vec![
         Span::styled(
           "TRANSCRIPT REVIEW",
@@ -820,10 +988,15 @@ impl App {
         Paragraph::new(Line::from(info)).style(Style::default().fg(Color::DarkGray)),
         info_area,
       );
-      let lines: Vec<Line> = state.lines.iter().cloned().map(Line::from).collect();
-      let paragraph = Paragraph::new(lines)
+      if !state.notes.is_empty() {
+        frame.render_widget(
+          Paragraph::new(state.notes_line()).style(Style::default().fg(Color::DarkGray)),
+          notes_area,
+        );
+      }
+      let rows: Vec<Line> = state.rows.iter().cloned().map(Line::from).collect();
+      let paragraph = Paragraph::new(rows)
         .block(Block::bordered().title("Transcript (per track)"))
-        .wrap(Wrap { trim: true })
         .scroll((state.scroll as u16, 0));
       frame.render_widget(paragraph, main_area);
     }
@@ -1117,10 +1290,65 @@ mod tests {
       dir.to_path_buf(),
       write_transcript(dir, entries),
       tracks.iter().map(|track| track.to_string()).collect(),
+      vec![
+        "speaker names off: no speakers.json in speakers".to_string(),
+        "transcript off: no parakeet-ultra-Q8_0.gguf model found".to_string(),
+      ],
       0,
       None,
       "Recording saved".to_string(),
     )
+  }
+
+  /// A review state measured as if the pane were `width` cells wide and `height` tall.
+  fn measured_state(
+    dir: &Path,
+    tracks: &[&str],
+    entries: &[TranscriptEntry],
+    width: usize,
+    height: usize,
+  ) -> ReviewState {
+    let mut state = review_state(dir, tracks, entries);
+    state.measure(width, height);
+    state
+  }
+
+  #[test]
+  fn review_status_line_surfaces_start_time_notes() {
+    let dir = transcript_dir("review-notes");
+    let state = review_state(&dir, &["01-mic"], &[entry("01-mic", 0, "S1", None, "one")]);
+    let line = state.notes_line();
+    assert!(
+      line.contains("speaker names off") && line.contains("transcript off"),
+      "start-time notes must reach the review screen: {line}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+  }
+
+  #[test]
+  fn wrap_display_rows_splits_long_lines_and_tracks_line_starts() {
+    let lines = vec![
+      "── 01-mic ──".to_string(),
+      "00:00:00  01·S1  one two three four five six seven eight nine ten".to_string(),
+    ];
+    let (rows, starts) = wrap_display_rows(&lines, 20);
+    assert!(
+      rows.len() > lines.len(),
+      "the long line must wrap: {rows:?}"
+    );
+    assert!(
+      rows.iter().all(|row| row.chars().count() <= 20),
+      "no row may exceed the pane width: {rows:?}"
+    );
+    assert_eq!(starts, vec![0, 1], "one start per logical line");
+    let rejoined = rows.join(" ");
+    assert!(
+      rejoined.contains("one") && rejoined.contains("ten"),
+      "wrapping must not drop text: {rows:?}"
+    );
+    let (empty_rows, empty_starts) = wrap_display_rows(&[String::new()], 10);
+    assert_eq!(empty_rows, vec![String::new()]);
+    assert_eq!(empty_starts, vec![0]);
   }
 
   #[test]
@@ -1156,6 +1384,7 @@ mod tests {
       dir.clone(),
       dir.join("transcript.jsonl"),
       vec!["01-mic".to_string(), "02-out".to_string()],
+      Vec::new(),
       0,
       None,
       "Recording saved".to_string(),
@@ -1177,6 +1406,7 @@ mod tests {
       dir.clone(),
       dir.join("broken.jsonl"),
       vec!["01-mic".to_string()],
+      Vec::new(),
       0,
       None,
       "Recording saved".to_string(),
@@ -1195,23 +1425,68 @@ mod tests {
   }
 
   #[test]
-  fn review_scrolls_within_the_transcript() {
+  fn review_scrolls_by_whole_lines_and_stops_at_the_last_page() {
     let dir = transcript_dir("review-scroll");
     let entries: Vec<TranscriptEntry> = (0..40)
       .map(|index| entry("01-mic", index as u64 * 1_000, "S1", None, "line"))
       .collect();
-    let mut state = review_state(&dir, &["01-mic"], &entries);
-    state.page = 10;
-    assert_eq!(state.lines.len(), 41);
-    state.scroll_by(100);
-    assert_eq!(state.scroll, 40, "clamped to the last line");
-    state.scroll_by(-(state.page as isize));
-    assert_eq!(state.scroll, 30);
-    state.scroll = 5;
-    state.scroll_by(-100);
-    assert_eq!(state.scroll, 0);
+    // A 12-row inner pane over 41 single-row lines: the last reachable offset is 29, so no
+    // scroll position can leave blank rows under the transcript.
+    let mut state = measured_state(&dir, &["01-mic"], &entries, 120, 12);
+    assert_eq!(state.rows.len(), 41);
+    assert_eq!(state.page, 12);
+    state.scroll_line(1);
+    assert_eq!(state.scroll, 1);
+    state.scroll_page(1);
+    assert_eq!(state.scroll, 13);
     state.scroll_to_end();
-    assert_eq!(state.scroll, 40);
+    assert_eq!(state.scroll, 29, "End shows the last page, never past it");
+    state.scroll_line(1);
+    assert_eq!(state.scroll, 29, "scrolling further must not overshoot");
+    state.scroll_page(-1);
+    assert_eq!(state.scroll, 17);
+    state.scroll = 5;
+    state.scroll_page(-1);
+    assert_eq!(state.scroll, 0);
+    state.scroll_line(-1);
+    assert_eq!(state.scroll, 0);
+    let _ = std::fs::remove_dir_all(dir);
+  }
+
+  #[test]
+  fn review_end_reveals_the_tail_of_wrapped_lines() {
+    let dir = transcript_dir("review-wrap-scroll");
+    let long = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima";
+    let entries: Vec<TranscriptEntry> = (0..6)
+      .map(|index| entry("01-mic", index as u64 * 1_000, "S1", None, long))
+      .collect();
+    // 60 columns and 6 rows: each 89-column transcript line wraps to 2 rows, so the tail was
+    // unreachable while the offset was counted in logical lines (the old bug: `End` landed at
+    // row 6 of 13).
+    let mut state = measured_state(&dir, &["01-mic"], &entries, 60, 6);
+    assert_eq!(state.lines.len(), 7, "one header + six entries");
+    assert_eq!(state.rows.len(), 13, "header + 6 x 2 wrapped rows");
+    assert_eq!(state.row_starts, vec![0, 1, 3, 5, 7, 9, 11]);
+
+    state.scroll_page(1);
+    assert_eq!(
+      state.scroll, 5,
+      "paging snaps to the start of a transcript line"
+    );
+    state.scroll_to_end();
+    assert!(
+      state.scroll + state.page >= state.rows.len(),
+      "the last wrapped row must be on screen: scroll {} page {} rows {}",
+      state.scroll,
+      state.page,
+      state.rows.len()
+    );
+    let last_line_start = *state.row_starts.last().unwrap();
+    assert!(
+      last_line_start >= state.scroll,
+      "the final transcript line must be reachable: start {last_line_start}, scroll {}",
+      state.scroll
+    );
     let _ = std::fs::remove_dir_all(dir);
   }
 
@@ -1223,19 +1498,18 @@ mod tests {
     let entries: Vec<TranscriptEntry> = (0..40)
       .map(|index| entry("01-mic", index as u64 * 1_000, "S1", None, "line"))
       .collect();
-    let mut state = review_state(&dir, &["01-mic"], &entries);
-    state.page = 10;
+    let state = measured_state(&dir, &["01-mic"], &entries, 120, 12);
     app.mode = Mode::Review(state);
     let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
 
     app.handle_key(press(KeyCode::Down)).unwrap();
     assert_eq!(app.mode_scroll(), Some(1));
     app.handle_key(press(KeyCode::PageDown)).unwrap();
-    assert_eq!(app.mode_scroll(), Some(11));
+    assert_eq!(app.mode_scroll(), Some(13));
     app.handle_key(press(KeyCode::PageUp)).unwrap();
     assert_eq!(app.mode_scroll(), Some(1));
     app.handle_key(press(KeyCode::End)).unwrap();
-    assert_eq!(app.mode_scroll(), Some(40));
+    assert_eq!(app.mode_scroll(), Some(29));
     app.handle_key(press(KeyCode::Home)).unwrap();
     assert_eq!(app.mode_scroll(), Some(0));
     assert!(!app.should_quit);
@@ -1271,6 +1545,23 @@ mod tests {
       only_problem.contains("transcription disabled"),
       "{only_problem}"
     );
+    assert!(
+      !warning.contains("dropped transcript line"),
+      "the stored reason must not repeat the dropped wording: {warning}"
+    );
+  }
+
+  #[test]
+  fn transcription_off_hint_names_the_recorder_reason() {
+    let notes = vec![
+      "speaker names off: no speakers.json in speakers".to_string(),
+      "transcript off: no parakeet-ultra-Q8_0.gguf model found in models".to_string(),
+    ];
+    assert_eq!(
+      transcript_off_reason(&notes),
+      "no parakeet-ultra-Q8_0.gguf model found in models"
+    );
+    assert!(transcript_off_reason(&[]).contains("parakeet-ultra"));
   }
 
   #[test]

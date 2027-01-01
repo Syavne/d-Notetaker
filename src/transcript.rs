@@ -299,10 +299,11 @@ impl TranscriptShared {
 
   /// Counts a turn that produced no transcript line and keeps the first reason; the
   /// counter is atomic and rendered by the TUI, so the stored reason never freezes a
-  /// stale count or masks a different later reason.
+  /// stale count or masks a different later reason. The reason is stored bare: the TUI
+  /// adds the "transcript lines dropped" wording once, in `tui::transcript_warning`.
   pub fn count_dropped(&self, reason: &str) {
     self.dropped.fetch_add(1, Ordering::SeqCst);
-    self.set_problem(format!("dropped transcript line: {reason}"));
+    self.set_problem(reason);
   }
 
   pub fn dropped(&self) -> u64 {
@@ -578,10 +579,6 @@ impl TranscriptWorker {
 
   pub fn shared(&self) -> Arc<TranscriptShared> {
     self.shared.clone()
-  }
-
-  pub fn path(&self) -> &Path {
-    &self.path
   }
 
   /// Drops the recorder's own senders (the diarizers dropped theirs when they joined)

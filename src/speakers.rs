@@ -30,16 +30,19 @@ pub const VECTORS_ENTRY: &str = "vectors.npy";
 pub const SUPPORTED_STORE_VERSION: u32 = 1;
 /// Only enrolled-and-confirmed profiles may be shown as a person's name.
 pub const CONFIRMED_STATUS: &str = "confirmed";
-/// Minimum cosine between a local cluster centroid and a store prototype for the
-/// cluster to be labeled with that profile.
+/// Minimum cosine between a local speaker cluster and an enrolled profile for the cluster
+/// to be labeled with that profile.
 ///
 /// Measured, not imported. STT-TTS `config.toml threshold_id = 0.60` scores a single
-/// enrolled utterance against a profile; here the query is a local cluster centroid of
-/// up to 16 prototypes, and max-over-many inflates cosine. `tests/live_speakers.rs`
-/// measures this store: worst true self-match 0.9181, best cross-profile non-match
-/// 0.6244 (`spk_0028` centroid against `spk_0023`), synthetic non-speech controls
-/// 0.11-0.14. 0.60 sat *below* a real cross-profile score, so the shipped value sits
-/// inside the measured band with margin on both sides.
+/// enrolled utterance against one profile. The query here is different: the cluster's most
+/// recent prototypes (`diarization::MAX_IDENTITY_PROTOTYPES`, i.e. the last ≤4) scored as
+/// the maximum over every query x stored pair, and max-over-many inflates cosine.
+/// `tests/live_speakers.rs` measures the migrated store under both protocols and asserts
+/// the shipped constant sits at least 0.05 inside each band: the centroid protocol measures
+/// worst self-match 0.9181 / best cross-profile non-match 0.6244 (`spk_0028` against
+/// `spk_0023`), the production-shaped max-over-≤4 protocol lifts the best cross score to
+/// 0.6529, and synthetic non-speech controls stay at 0.11-0.14. 0.60 sat *below* a real
+/// cross-profile score, which is why the shipped value is higher.
 pub const MATCH_THRESHOLD: f32 = 0.75;
 
 /// One enrolled profile with its stored prototypes (rows of `dim` floats).
@@ -118,6 +121,11 @@ impl SpeakerStore {
   /// Loads and validates the store. Any structural problem is an error: the caller
   /// disables name matching with a warning instead of guessing at identities.
   pub fn load(dir: &Path, expected_dim: usize) -> Result<Self> {
+    ensure!(
+      expected_dim > 0,
+      "the speaker embedding model reports a {expected_dim}-dimensional embedding; refusing \
+       to match identities with it"
+    );
     let json_path = dir.join(STORE_JSON);
     let npz_path = dir.join(PROTOTYPES_NPZ);
     let speakers_json_sha256 =
@@ -141,7 +149,7 @@ impl SpeakerStore {
     for (id, vector) in ids.iter().zip(&vectors) {
       ensure!(
         vector.iter().all(|value| value.is_finite()),
-        "{} has a non-finite prototype value for profile {id}; refusing to match with a          corrupt store",
+        "{} has a non-finite prototype value for profile {id}; refusing to match with a corrupt store",
         npz_path.display()
       );
     }
@@ -185,7 +193,7 @@ impl SpeakerStore {
       }
       ensure!(
         profile.prototypes == stored.len(),
-        "{} declares {} prototypes for profile {id} but {} were loaded; the store copy is          inconsistent",
+        "{} declares {} prototypes for profile {id} but {} were loaded; the store copy is inconsistent",
         json_path.display(),
         profile.prototypes,
         stored.len()
@@ -432,6 +440,10 @@ fn decode_f32_matrix(
   let rows = header.shape[0];
   let dim = header.shape[1];
   ensure!(
+    dim > 0,
+    "vectors.npy declares rows of {dim} floats; refusing to decode a zero-width prototype"
+  );
+  ensure!(
     data.len() == rows * dim * 4,
     "vectors.npy has {} bytes, expected {}",
     data.len(),
@@ -462,6 +474,11 @@ fn decode_unicode_ids(header: &NpyHeader, data: &[u8]) -> Result<Vec<String>> {
   let width: usize = header.descr[2..]
     .parse()
     .with_context(|| format!("ids.npy descr '{}' is malformed", header.descr))?;
+  ensure!(
+    width > 0,
+    "ids.npy descr '{}' declares zero-width profile ids",
+    header.descr
+  );
   ensure!(
     header.shape.len() == 1,
     "ids.npy shape {:?} is not 1-D",
@@ -681,6 +698,41 @@ mod tests {
     let error = SpeakerStore::load(&dir, 192).expect_err("dim must match the embedder");
     assert!(
       format!("{error:#}").contains("expected 192 dimensions"),
+      "chain: {error:#}"
+    );
+  }
+
+  #[test]
+  fn degenerate_widths_are_refused_instead_of_panicking() {
+    // `chunks_exact(0)` panics, so a zero-width member is a data error, never a decode.
+    let vectors = NpyHeader {
+      descr: "<f4".to_string(),
+      fortran_order: false,
+      shape: vec![2, 0],
+    };
+    let error = decode_f32_matrix(&vectors, &[], 0).expect_err("zero-width prototype rows");
+    assert!(
+      format!("{error:#}").contains("zero-width"),
+      "chain: {error:#}"
+    );
+
+    let ids = NpyHeader {
+      descr: "<U0".to_string(),
+      fortran_order: false,
+      shape: vec![1],
+    };
+    let error = decode_unicode_ids(&ids, &[]).expect_err("zero-width profile ids");
+    assert!(
+      format!("{error:#}").contains("zero-width"),
+      "chain: {error:#}"
+    );
+
+    // A zero-dimensional embedder is refused before any member is decoded.
+    let dir = temp_dir("zero-dim");
+    synthetic_store(&dir, 1, 0, 2, 2);
+    let error = SpeakerStore::load(&dir, 0).expect_err("a 0-dimensional model cannot match");
+    assert!(
+      format!("{error:#}").contains("0-dimensional"),
       "chain: {error:#}"
     );
   }

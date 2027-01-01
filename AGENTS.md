@@ -29,16 +29,21 @@ cargo run --release
 `transcribe-cpp`, `sherpa-onnx`, `webrtc-vad` and `zip` are pinned with `=` because they
 must coexist in one binary: a caret range on any of them lets `cargo update` move native
 code underneath the combined link. `examples/asr_link_probe.rs` is that gate — it runs
-with defaults (pinned models + EN fixture) and asserts VAD output, the exact known English
-sentence, `en` language ID, and TitaNet drift `< 1e-3` across the ASR model load. It must
-keep building and running. CMake and a
-C++ compiler are build requirements (sherpa-onnx native libs, `webrtc-vad` via `cc`).
+with defaults (pinned models + EN fixture) and asserts VAD output, non-empty text that
+recognizes the EN fixture (`contains("meeting")`), `en` language ID, and TitaNet drift
+`< 1e-3` across the ASR model load; exact fixture text and language belong to the ignored
+`live_transcribe` gate. It must keep building and running. CMake and a C++ compiler are
+build requirements (`transcribe-cpp` builds its vendored ggml with CMake, or links a prebuilt
+install prefix via `TRANSCRIBE_DIR`; `webrtc-vad` goes through `cc`).
 
 The ignored live test needs PulseAudio/PipeWire-Pulse, `pactl`, `parec`, and `paplay`.
 It creates an isolated pid-named null sink (no audible loopback) and removes it on
 normal exit/panic, then plays the English speech fixture into that sink in a second
 session and asserts at least one non-empty `transcript.jsonl` line — the only end-to-end
-proof of the VAD → diarizer → intervention → transcript-worker chain. Never use real microphones or play audio to physical outputs in
+proof of the VAD → diarizer → intervention → transcript-worker chain. That transcript phase
+is skipped with a printed reason, never failed, when the pinned ASR GGUF cannot be resolved:
+the raw chunk and finalized-intervention assertions (the audio contract) never depend on the
+ASR assets, so a machine without them must still be able to run the audio gate. Never use real microphones or play audio to physical outputs in
 automated tests; use synthetic PCM with the worker functions or isolated null sinks.
 
 ## Code map
@@ -51,7 +56,7 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
 | `src/session.rs` | Timestamped session directory allocation, track ids/slugs, manifest schema v3 (`SessionManifest`/`TrackManifest`/`ChunkManifest`/`InterventionManifest`/VAD config), atomic manifest writes |
 | `src/wav.rs` | Native-format WAV writer, header patch on flush, `sync_data` every 2 s, 300 s / 256 MiB chunk constants |
 | `src/vad.rs` | `WebrtcVad` detector (native PCM → in-memory mono 16 kHz copy), `SpeechDetector` seam, `GateFrame { index, data, is_speech }`, RMS/dBFS per format, and `VadGate` state machine (pre-roll ring, candidate buffering, min utterance, RMS floor, trailing trim, flush) |
-| `src/transcribe.rs` | Pinned `GgufSpec`s, env/`models/`/HF-cache model resolution, size-always + cached-sha256 verification (stamp under `$XDG_CACHE_HOME/d-notetaker/model-checks`, keyed by path+size+mtime), WAV decode, in-memory 16 kHz mono `f32` conversion (20 min cap), language-ID session, `Transcriber` seam + `ParakeetTranscriber` (`n_threads` = 4 for ASR, 2 for language ID) |
+| `src/transcribe.rs` | Pinned `GgufSpec`s, env/`models/`/HF-cache model resolution, size-always + cached-sha256 verification (stamp under `$XDG_CACHE_HOME/d-notetaker/model-checks`, keyed by path+size+mtime+a head/tail content fingerprint), WAV decode, in-memory 16 kHz mono `f32` conversion (20 min cap), language-ID session, `Transcriber` seam + `ParakeetTranscriber` (`n_threads` = 4 for ASR, 2 for language ID) |
 | `src/speakers.rs` | Read-only STT-TTS store loader (`speakers.json` + `prototypes.npz`: NPY v1/v2 headers, UTF-32 `<U8` ids, version/dim/`confirmed`/declared-count/finite guards, sha256 of both files) and max-cosine matcher (`MATCH_THRESHOLD = 0.75`, non-finite never matches); `store_dir_from_env` (`DNOTETAKER_SPEAKER_STORE`, default `./speakers`) |
 | `src/transcript.rs` | `TranscriptEntry`, append+flush-per-line `transcript.jsonl` writer (`sync_all` on stop), truncated-tail-tolerant reader, byte-bounded queue + supervised `transcript` worker, bounded live snapshot |
 | `src/diarization.rs` | `SherpaSpeakerEmbedder` (TitaNet-small ONNX), `SpeakerEmbedder` seam, online per-track speaker clusters, streaming `LiveSplitter` (islands, pauses, padding, intervention rotation), intervention writer |
@@ -143,9 +148,10 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
 - **Transcription is best effort; audio and raw-first ordering stay first-class.** The
   transcript worker consumes only finalized-turn path+metadata events (never PCM) over a
   byte-bounded `sync_channel` (8 MiB of referenced audio, `TRANSCRIPT_QUEUE_MESSAGES = 256`
-  valve); overflow or a closed queue drops that line, increments a visible counter, and
+  valve, plus at most one more turn on an empty queue so a large island is never starved);
+  overflow or a closed queue drops that line, increments a visible counter, and
   records the first problem. Raw capture and diarization never wait on ASR. The worker
-  thread resolves, verifies (size always, sha256 once per path+size+mtime) and loads the
+  thread resolves, verifies (size always, sha256 once per path+size+mtime+fingerprint) and loads the
   pinned GGUFs itself, so `Recorder::start_with_options` never stalls on model I/O. Each
   turn is read from disk, downmixed/resampled in memory to 16 kHz mono `f32` (cap
   `MAX_ASR_INPUT_MS`), language-identified, and recognized with `n_threads = 4` (2 for
@@ -155,7 +161,7 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   missing file and one truncated tail line, and the manifest stays schema v3
   (`src/session.rs` is not part of the transcript path). `Recorder::stop` joins the
   diarizers, then closes the transcript queue and joins that worker. Admission and close
-  share one lock and the byte-cap reservation is a CAS, so the 8 MiB bound is exact, queue
+  share one lock and the byte-cap reservation is a CAS, so the 8 MiB target is race-free, queue
   bytes never leak, and no turn can slip in after close returns. After close the worker
   gets at most `TRANSCRIPT_SHUTDOWN_BUDGET` (30 s) for turns already queued and then drops
   and counts the rest, so stop never waits on an unbounded ASR backlog (one in-flight turn
@@ -168,7 +174,9 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   max-over-≤4 band, whose best cross score is 0.6529). Store loading validates version,
   dimension, `confirmed` status, declared versus loaded prototype counts and finite
   values, and reports the sha256 of both files; a non-finite score never matches. Nothing
-  is written to the store and no enrollment exists.
+  is written to the store and no enrollment exists. `Recorder::notes` (live splitting, the
+  sha256 of both store files, and every "… off: reason") is rendered as the review screen's
+  status line, so a disabled feature always reaches the operator with its reason.
 - **Virtual sink lifecycle:** `VirtualSink::ensure` owns `DNotetakerSink` (null sink)
   plus its monitor-to-default-sink loopback (20 ms latency), reusing an orphaned
   matching null sink and refreshing the loopback. Load a replacement loopback before
@@ -195,13 +203,16 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   formats refuse with a message, `a` toggle all supported, `Enter`/`r` start recording,
   `f` refresh sources, `q`/`Esc`/`Ctrl-C` quit.
 - Recording: sources locked; a transcript pane under the track list shows the session's
-  transcript snapshot (newest kept in view) plus a red dropped-lines warning; `s`/`Enter`
+  transcript snapshot (newest kept in view) plus a red dropped-lines warning, and names the
+  recorder's own reason when transcription is off; the picker checkbox keeps showing
+  `(model unavailable)` after a start whose speaker model failed to load; `s`/`Enter`
   stop, finalize, and open the transcript review screen; `q`/`Ctrl-C` stop and quit.
   Stopping finalizes all open chunks and `sync_all`s `transcript.jsonl`.
 - Review (`Mode::Review`): per-track transcript of the session that just ended with
-  track-qualified labels (`01·S2`, `01·Ada Q` when the store matched); `↑/↓` one line,
-  `PgUp`/`PgDn` one page, `Home`/`End` jump, `Enter`/`Esc` back to the picker,
-  `q`/`Ctrl-C` quit. A dropped-lines counter, transcript problem, or unreadable/corrupt
+  track-qualified labels (`01·S2`, `01·Ada Q` when the store matched), pre-wrapped into the
+  pane's display rows so `↑/↓` step one whole transcript line and `End` always lands on the
+  newest line; `PgUp`/`PgDn` one page, `Home`/`End` jump, `Enter`/`Esc` back to the picker,
+  `q`/`Ctrl-C` quit. A status line above the list shows `Recorder::notes`. A dropped-lines counter, transcript problem, or unreadable/corrupt
   transcript is reported on the review info line instead of failing the stop.
 - Empty selection, unsupported source, provisioning failure, and track errors are shown
   in-app; do not panic the TUI for recoverable PulseAudio errors.

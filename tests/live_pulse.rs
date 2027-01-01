@@ -3,7 +3,8 @@ use d_notetaker::pulse::{
   DeviceKind, Pulse, SampleFormat, SampleSpec, VIRTUAL_SINK_NAME, VirtualSink,
 };
 use d_notetaker::recorder::Recorder;
-use d_notetaker::transcript::read_transcript;
+use d_notetaker::transcribe::ModelOverrides;
+use d_notetaker::transcript::{availability_reason, read_transcript};
 use d_notetaker::vad::{VadConfig, rms_dbfs};
 use d_notetaker::wav::WavChunkWriter;
 use std::f32::consts::PI;
@@ -242,7 +243,8 @@ fn live_virtual_sink_and_tone_capture() {
     spec.format.wav_format_tag()
   );
 
-  if std::path::Path::new("models/nemo_en_titanet_small.onnx").is_file() {
+  let speaker_model = std::path::Path::new("models/nemo_en_titanet_small.onnx");
+  if speaker_model.is_file() {
     assert!(
       recorder.live_split_enabled(),
       "live splitting should be enabled when the model file is present"
@@ -270,7 +272,23 @@ fn live_virtual_sink_and_tone_capture() {
   // End-to-end transcription gate: real speech played through the isolated sink must
   // produce at least one non-empty `transcript.jsonl` line, proving the whole chain
   // VAD -> diarizer -> finalized intervention -> transcript worker -> crash-safe file.
-  if std::path::Path::new("models/nemo_en_titanet_small.onnx").is_file() {
+  //
+  // The audio contract (raw chunks + finalized interventions) asserted above never depends
+  // on the ASR assets, so this phase is skipped — not failed — when the pinned parakeet
+  // GGUF cannot be resolved exactly like the app disables transcription on a real machine.
+  let transcript_off =
+    availability_reason(std::path::Path::new("models"), &ModelOverrides::from_env());
+  if !speaker_model.is_file() {
+    println!(
+      "skipping the transcript phase: {} is missing (audio assertions above still ran)",
+      speaker_model.display()
+    );
+  } else if let Some(reason) = transcript_off.as_deref() {
+    println!(
+      "skipping the transcript phase: transcription is disabled ({reason}) \
+       (audio assertions above still ran)"
+    );
+  } else {
     let speech_fixture =
       std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/asr/en-meeting.wav");
     assert!(
@@ -298,7 +316,8 @@ fn live_virtual_sink_and_tone_capture() {
 
     assert!(
       speech.transcription_enabled(),
-      "transcript worker should run when live splitting and the pinned ASR model are        available: {:?}",
+      "transcript worker should run when live splitting and the pinned ASR model are \
+       available: {:?}",
       speech.notes()
     );
     let speech_track = &speech.manifest().snapshot().tracks[0];

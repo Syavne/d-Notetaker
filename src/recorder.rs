@@ -223,7 +223,6 @@ pub struct Recorder {
   transcript: Option<TranscriptWorker>,
   transcript_shared: Option<Arc<TranscriptShared>>,
   transcript_summary: Option<TranscriptSummary>,
-  speaker_store_sha256: Option<String>,
 }
 
 impl Recorder {
@@ -304,9 +303,6 @@ impl Recorder {
       Some(embedder) => load_speaker_store(&options, embedder.dim(), &mut notes),
       None => None,
     };
-    let speaker_store_sha256 = speaker_store
-      .as_ref()
-      .map(|store| store.speakers_json_sha256.clone());
     let model_dir = options
       .asr_model_dir
       .clone()
@@ -482,7 +478,6 @@ impl Recorder {
       transcript,
       transcript_shared,
       transcript_summary: None,
-      speaker_store_sha256,
     })
   }
 
@@ -510,7 +505,9 @@ impl Recorder {
     self.warning.as_deref()
   }
 
-  /// Start-time status lines: live splitting, speaker store hash, transcript status.
+  /// Start-time status lines: live splitting, speaker store hash, transcript status. The
+  /// TUI renders them in the review screen's status line, so a disabled feature always
+  /// carries its reason to the operator instead of dying in a field.
   pub fn notes(&self) -> &[String] {
     &self.notes
   }
@@ -535,11 +532,6 @@ impl Recorder {
   /// Set once `stop` has shut the transcript worker down.
   pub fn transcript_summary(&self) -> Option<&TranscriptSummary> {
     self.transcript_summary.as_ref()
-  }
-
-  /// `speakers.json` hash of the loaded store, so a stale copy is visible at start.
-  pub fn speaker_store_sha256(&self) -> Option<&str> {
-    self.speaker_store_sha256.as_deref()
   }
 
   pub fn stop(&mut self) -> Result<()> {
@@ -694,7 +686,7 @@ fn load_speaker_store(
   match SpeakerStore::load(&dir, dim) {
     Ok(store) => {
       notes.push(format!(
-        "speaker names from {} ({} profiles, speakers.json sha256 {}, prototypes.npz          sha256 {})",
+        "speaker names from {} ({} profiles, speakers.json sha256 {}, prototypes.npz sha256 {})",
         dir.display(),
         store.profiles.len(),
         store.speakers_json_sha256,
