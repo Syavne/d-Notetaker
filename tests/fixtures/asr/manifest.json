@@ -2,7 +2,11 @@
   "description": "Synthetic TTS fixtures for the d-Notetaker live transcription gate, stored as 16 kHz mono s16le WAV. No private call audio.",
   "provenance": "Transcoded from STT-TTS tests/fixtures/transcribe-cpp/*.flac with `ffmpeg -ar 16000 -ac 1 -c:a pcm_s16le`. Original synthesis: English via ffmpeg flite filter (voice slt), Spanish via Piper TTS (es_ES-davefx-medium).",
   "consent": "synthetic speech only; no human recording copied from the private corpus",
-  "backend": "transcribe-cpp 0.6.0, parakeet-ultra-Q8_0.gguf (sha256 007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59), lang-id-voxlingua107-ecapa-Q8_0.gguf (sha256 063e6cb0af3d53085fc7d68356dfde5ecee2ffa7bc79855f7e4ff930081bfe3a)",
+  "license_notes": {
+    "en": "Synthetic output from ffmpeg's flite filter (libflite voice slt); Flite is distributed under the Carnegie Mellon University BSD-like license (https://github.com/festvox/flite/blob/master/COPYING).",
+    "es": "Synthetic output from Piper TTS voice es_ES-davefx-medium in rhasspy/piper-voices (https://huggingface.co/rhasspy/piper-voices/tree/8d2c956a41f53fda9e69322732b123196795ab29); the repository metadata declares MIT and the voice model card declares its dataset CC0."
+  },
+  "backend": "transcribe-cpp 0.6.0, parakeet-ultra-Q8_0.gguf and lang-id-voxlingua107-ecapa-Q8_0.gguf (pinned revisions, sizes and sha256: docs/MODELS.md)",
   "expected_text_source": "STT-TTS tests/fixtures/transcribe-cpp/manifest.json; the same strings were produced verbatim by that backend and re-confirmed by the d-notetaker spike",
   "fixtures": [
     {

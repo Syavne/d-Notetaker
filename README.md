@@ -6,6 +6,31 @@ separate native-format track, skip long silences while preserving speech edges, 
 survive crashes with chunked, header-synced WAV files plus an atomically rewritten
 manifest.
 
+## Models
+
+All inference runs locally and offline. The model files are **not bundled** and are
+**not downloaded at runtime**; place them manually in `models/`, point the environment
+overrides at them, or populate the Hugging Face cache. Resolution order and the TitaNet
+download command are under [Requirements](#requirements); [`docs/MODELS.md`](docs/MODELS.md)
+owns each asset's size, sha256, license, pinned artifact URL, upstream revision, and
+attribution notices.
+
+| Asset | Used for | Required for | If missing |
+|---|---|---|---|
+| `nemo_en_titanet_small.onnx` | TitaNet speaker embeddings for live clustering and splitting | Live speaker splitting and transcription | Splitting and transcription are disabled with a warning; raw recording still works |
+| `parakeet-ultra-Q8_0.gguf` | Multilingual speech-to-text (25 European languages), producing transcript turns | Live transcript | Transcript is disabled with a warning; raw recording and live splitting still work |
+| `lang-id-voxlingua107-ecapa-Q8_0.gguf` | Spoken-language identification (107 languages); records `lang`, `lang_prob`, and the `en`/`es` in-scope mass | Optional language labels | The ASR model's language prediction is used instead, and `lang_prob` / `in_scope_prob` are omitted |
+
+The two GGUF models are only used by the live transcript worker. TitaNet embeddings are
+only used for local speaker clustering and splitting; optional speaker names come from
+the separate read-only `speakers/` enrollment store, which is user data and is never
+shipped. [`docs/MODELS.md`](docs/MODELS.md) is the single source for the three assets'
+sizes, sha256 values, licenses, upstream revisions, modifications, and attribution
+notices, including the open review note on the TitaNet-S license basis; the pinned specs
+in `src/transcribe.rs` and `src/diarization.rs` are kept in step with it. If you
+redistribute the model files or build binaries, preserve those notices and see
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for code-dependency notices.
+
 ## Requirements
 
 - Linux with PulseAudio or PipeWire-Pulse and the `pactl` / `parec` tools
@@ -17,10 +42,10 @@ manifest.
   — to skip that build). `sherpa-onnx` downloads its prebuilt
   native libraries on first build (network needed unless cached or `SHERPA_ONNX_LIB_DIR`
   is set).
-- Speaker model at `models/nemo_en_titanet_small.onnx` (39 MB, gitignored). It is
-  required for live speaker splitting; override the path with
-  `DNOTETAKER_SPEAKER_MODEL`. If missing, raw recording still works and live splitting
-  is disabled with a warning. Download it with:
+- Speaker model at `models/nemo_en_titanet_small.onnx` (gitignored; its size, sha256, and
+  license are in [`docs/MODELS.md`](docs/MODELS.md)), required for live speaker splitting;
+  override the path with `DNOTETAKER_SPEAKER_MODEL`. If missing, raw recording still works
+  and live splitting is disabled with a warning. Download it with:
   `mkdir -p models && curl -L -o models/nemo_en_titanet_small.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_titanet_small.onnx`
 - ASR models for the live transcript (`transcribe-cpp` 0.6.0, CPU only), resolved in this
   order: `DNOTETAKER_ASR_MODEL` / `DNOTETAKER_LANGID_MODEL`, then `models/<file>`, then the
@@ -29,15 +54,14 @@ manifest.
   Nothing is downloaded at runtime; if the ASR model cannot be resolved
   the transcript is disabled with a warning and recording is unaffected.
 
-  | File | Size | sha256 |
-  |---|---|---|
-  | `parakeet-ultra-Q8_0.gguf` | 740,363,168 B | `007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59` |
-  | `lang-id-voxlingua107-ecapa-Q8_0.gguf` | 26,693,632 B | `063e6cb0af3d53085fc7d68356dfde5ecee2ffa7bc79855f7e4ff930081bfe3a` |
+  The pinned file names, sizes, and sha256 values for both GGUFs — with their licenses,
+  pinned artifact URLs, upstream revisions, and attribution notices — are recorded in
+  [`docs/MODELS.md`](docs/MODELS.md), the single source for those values.
 
   Size is always verified; the sha256 is computed once and cached in
   `$XDG_CACHE_HOME/d-notetaker/model-checks` keyed by path + size + mtime + a head/tail
   content fingerprint, so a replaced or edited file is re-hashed instead of trusted. Expect roughly 0.8 GiB resident while
-  transcription is on (the 740 MB GGUF plus the ASR runtime); the worker uses 4 inference
+  transcription is on (the pinned ASR GGUF plus the ASR runtime); the worker uses 4 inference
   threads and the language-ID session 2, always below the capture threads in priority.
 - Language ID is reported, never restricted: each transcript line keeps the model's open-set
   `lang`/`lang_prob` and adds `in_scope_prob`, the open-set probability mass on the served
@@ -400,4 +424,6 @@ formats/rates, silence, and noise.
 
 ## License
 
-See [LICENSE.md](LICENSE.md).
+See [LICENSE.md](LICENSE.md) for the project license (ISC), [`docs/MODELS.md`](docs/MODELS.md)
+for model provenance, attribution, and license texts, and
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for third-party code and asset notices.

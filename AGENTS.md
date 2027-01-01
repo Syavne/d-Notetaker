@@ -76,6 +76,8 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
 | `tests/live_diarization.rs` | Ignored real-model streaming check on a WAV chunk (`DNOTETAKER_DIARIZATION_WAV`), e.g. chunk 344 → 3 speakers |
 | `examples/diarize_bench.rs` | Dry-run WAV → turn JSON runner for tuning (`DIAR_*` env overrides) |
 | `tools/diarization/` | Local STT-TTS anonymized benchmark exporter + metrics evaluator; artifacts stay in gitignored `notes/`; methodology/findings in `docs/TUNING.md` |
+| `docs/MODELS.md` | Single source for each model asset's size, sha256, license, pinned artifact URL, upstream revision, and attribution/modification notice; `docs/licenses/` (model texts) and `docs/model-notices/` hold the verbatim texts it pins |
+| `THIRD_PARTY_NOTICES.md` | Third-party **code** inventory (native components + direct crates) with its own `docs/licenses/` copies; defers all model facts to `docs/MODELS.md` |
 
 ## Non-negotiable invariants
 
@@ -281,7 +283,11 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   name mid-session. The live TUI snapshot is capped at `TRANSCRIPT_SNAPSHOT_TAIL` entries
   (the transcript file keeps everything). Models are never downloaded at runtime; `models/` and
   `speakers/` are gitignored; the native crates stay pinned with `=` because they must link
-  in one binary. Island splitting is
+  in one binary. Model asset facts (file name, size, sha256, license) live only in
+  `docs/MODELS.md`; `README.md`, `tests/fixtures/asr/manifest.json`, and
+  `THIRD_PARTY_NOTICES.md` link there instead of restating them, and changing a pinned spec
+  in `src/transcribe.rs` or `src/diarization.rs` requires updating that file's summary row
+  and the matching `docs/model-notices/` notice in the same change. Island splitting is
   pause-based with a 10 s/16 MiB block cap; overlapping speech, mid-block speaker changes
   without pauses, and same-speaker merging across a VAD segment close are missed.
   `sherpa-onnx` downloads prebuilt native libs on first build (network or

@@ -1,0 +1,19 @@
+Modifications: k2-fsa/sherpa-onnx converted / exported NVIDIA TitaNet-S (TitaNet
+Small) from the NVIDIA NeMo model to ONNX for use with sherpa-onnx.
+
+Original model: NVIDIA TitaNet-S, version 1.19.0
+Source: https://catalog.ngc.nvidia.com/orgs/nvidia/teams/nemo/models/titanet_small
+License: Apache License 2.0 (NVIDIA NeMo Toolkit LICENSE,
+https://github.com/NVIDIA/NeMo/blob/main/LICENSE)
+
+Conversion script:
+https://github.com/k2-fsa/sherpa-onnx/blob/68a525a02443b8d22b0049e90ea5fdf7ce393f91/scripts/nemo/speaker-verification/export-onnx.py
+(Copyright 2024 Xiaomi Corp.; authors: Fangjun Kuang; Apache-2.0).
+
+The conversion exported the NeMo checkpoint to ONNX and added runtime metadata
+fields (framework, language, url, comment, sample_rate, output_dim, and feature
+preprocessing details). The model weights were not retrained or fine-tuned.
+The file is distributed as the `nemo_en_titanet_small.onnx` asset in the
+k2-fsa/sherpa-onnx GitHub release `speaker-recongition-models` (asset published
+2024-10-14). The referenced file is 40,257,283 bytes with SHA-256
+`ad4a1802485d8b34c722d2a9d04249662f2ece5d28a7a039063ca22f515a789e`.
