@@ -30,20 +30,21 @@ pub const VECTORS_ENTRY: &str = "vectors.npy";
 pub const SUPPORTED_STORE_VERSION: u32 = 1;
 /// Only enrolled-and-confirmed profiles may be shown as a person's name.
 pub const CONFIRMED_STATUS: &str = "confirmed";
-/// Minimum cosine between a local speaker cluster and an enrolled profile for the cluster
-/// to be labeled with that profile.
+/// Minimum cosine between a local speaker cluster centroid and an enrolled profile for
+/// the cluster to be labeled with that profile.
 ///
-/// Measured, not imported. STT-TTS `config.toml threshold_id = 0.60` scores a single
-/// enrolled utterance against one profile. The query here is different: the cluster's most
-/// recent prototypes (`diarization::MAX_IDENTITY_PROTOTYPES`, i.e. the last ≤4) scored as
-/// the maximum over every query x stored pair, and max-over-many inflates cosine.
-/// `tests/live_speakers.rs` measures the migrated store under both protocols and asserts
-/// the shipped constant sits at least 0.05 inside each band: the centroid protocol measures
-/// worst self-match 0.9181 / best cross-profile non-match 0.6244 (`spk_0028` against
-/// `spk_0023`), the production-shaped max-over-≤4 protocol lifts the best cross score to
-/// 0.6529, and synthetic non-speech controls stay at 0.11-0.14. 0.60 sat *below* a real
-/// cross-profile score, which is why the shipped value is higher.
-pub const MATCH_THRESHOLD: f32 = 0.75;
+/// The cluster query is the normalized mean of its confidently assigned embeddings, not a
+/// single utterance or a max over stored prototypes. Calibration against 2,814 matched
+/// STT-TTS clips (26,613 s, after applying the session-summary speaker corrections) grouped
+/// into 52 session-speaker cluster centroids gave zero wrong top-1 profiles at threshold
+/// 0.60 with [`MATCH_MARGIN`] 0.10 and 98.1% coverage; the migrated-store centroid bands
+/// remain worst self-match 0.9181 / best cross-profile non-match 0.6244. Synthetic
+/// non-speech controls stay at 0.11-0.14.
+pub const MATCH_THRESHOLD: f32 = 0.60;
+/// Required gap between the best and runner-up profile scores. Rejects ambiguous
+/// centroids that clear the absolute floor but sit between two enrolled voices; the
+/// calibrated policy accepts 98.1% of STT-TTS cluster centroids with zero wrong labels.
+pub const MATCH_MARGIN: f32 = 0.10;
 
 /// One enrolled profile with its stored prototypes (rows of `dim` floats).
 #[derive(Debug, Clone, PartialEq)]
@@ -243,13 +244,13 @@ impl SpeakerStore {
     scored
   }
 
-  /// Best match at the shipped [`MATCH_THRESHOLD`].
+  /// Best match at the shipped [`MATCH_THRESHOLD`] and [`MATCH_MARGIN`].
   pub fn best_match(&self, prototypes: &[Vec<f32>]) -> Option<SpeakerMatch> {
-    self.best_match_with_threshold(prototypes, MATCH_THRESHOLD)
+    self.best_match_with_policy(prototypes, MATCH_THRESHOLD, MATCH_MARGIN)
   }
 
-  /// Best match at an explicit threshold, so the measurement gate can probe the
-  /// margins around the shipped constant.
+  /// Best match at an explicit threshold, without the runner-up margin rule, so the
+  /// measurement gate can probe the absolute score band.
   pub fn best_match_with_threshold(
     &self,
     prototypes: &[Vec<f32>],
@@ -267,6 +268,29 @@ impl SpeakerStore {
       profile_id: profile.id.clone(),
       name: profile.name.clone(),
       score,
+    })
+  }
+
+  /// Best match at an explicit threshold and top-1/top-2 margin.
+  pub fn best_match_with_policy(
+    &self,
+    prototypes: &[Vec<f32>],
+    threshold: f32,
+    margin: f32,
+  ) -> Option<SpeakerMatch> {
+    if prototypes.is_empty() {
+      return None;
+    }
+    let scored = self.scores(prototypes);
+    let (profile, score) = scored.first()?;
+    let runner_up = scored.get(1).map_or(0.0, |(_, score)| *score);
+    if !score.is_finite() || *score < threshold || *score - runner_up < margin {
+      return None;
+    }
+    Some(SpeakerMatch {
+      profile_id: profile.id.clone(),
+      name: profile.name.clone(),
+      score: *score,
     })
   }
 }
@@ -836,6 +860,45 @@ mod tests {
       store.best_match(&[]).is_none(),
       "no prototypes means no match"
     );
+  }
+
+  #[test]
+  fn speaker_match_margin_rejects_ambiguous_profile() {
+    let dir = temp_dir("match-margin");
+    let json = serde_json::json!({
+      "version": 1,
+      "next_id": 3,
+      "last_mint_ts": 0,
+      "speakers": {
+        "spk_0001": { "name": "Ada Q", "status": "confirmed", "prototypes": 1 },
+        "spk_0002": { "name": "Grace R", "status": "confirmed", "prototypes": 1 }
+      }
+    });
+    fs::write(
+      dir.join(STORE_JSON),
+      serde_json::to_vec_pretty(&json).expect("json"),
+    )
+    .expect("write json");
+    let ids = write_npy_ids(&["spk_0001", "spk_0002"], 8, false);
+    let vectors = write_npy_f4(&[vec![1.0, 0.0, 0.0], vec![0.0, 1.0, 0.0]], 3, false);
+    write_npz(&dir.join(PROTOTYPES_NPZ), &ids, &vectors).expect("write npz");
+    let store = SpeakerStore::load(&dir, 3).expect("load store");
+
+    let clear = vec![0.8_f32, 0.6, 0.0];
+    let clear_match = store.best_match(&[clear]).expect("clear winner matches");
+    assert_eq!(clear_match.profile_id, "spk_0001");
+    assert!(clear_match.score > 0.75);
+
+    let ambiguous = vec![0.75_f32, 0.66, 0.0];
+    let abs = store
+      .best_match_with_threshold(std::slice::from_ref(&ambiguous), MATCH_THRESHOLD)
+      .expect("absolute floor alone accepts the ambiguous centroid");
+    assert_eq!(abs.profile_id, "spk_0001");
+    assert!(
+      store.best_match(&[ambiguous]).is_none(),
+      "top1-top2 gap below MATCH_MARGIN must reject the ambiguous profile"
+    );
+    fs::remove_dir_all(dir).unwrap();
   }
 
   #[test]

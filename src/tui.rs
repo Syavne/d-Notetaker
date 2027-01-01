@@ -1,5 +1,6 @@
 use crate::pulse::{Device, Pulse, VIRTUAL_SINK_NAME, VirtualSink};
 use crate::recorder::{Recorder, RecorderOptions, TrackInfo, TrackState};
+use crate::speaker_map::SessionSpeakers;
 use crate::transcript::{TranscriptEntry, read_transcript, transcript_path};
 use crate::vad::VadConfig;
 use anyhow::{Context, Result};
@@ -36,6 +37,7 @@ struct RecordingSnapshot {
   live_split: bool,
   transcript_available: bool,
   transcript: Vec<TranscriptEntry>,
+  speakers: SessionSpeakers,
   transcript_dropped: u64,
   transcript_problem: Option<String>,
   /// Audio bytes queued for the recogniser right now; rendered when non-zero.
@@ -52,6 +54,12 @@ struct ReviewState {
   session_dir: PathBuf,
   transcript_file: PathBuf,
   tracks: Vec<String>,
+  started_at: DateTime<Local>,
+  /// Parsed transcript lines kept for rebuilding review text when `speakers.json`
+  /// changes on disk while Review is open.
+  entry_list: Vec<TranscriptEntry>,
+  /// Mutable session identity map loaded from `speakers.json`.
+  speakers: SessionSpeakers,
   /// Start-time notes carried over from the session that just ended.
   notes: Vec<String>,
   lines: Vec<String>,
@@ -73,6 +81,7 @@ struct ReviewState {
   dropped: u64,
   problem: Option<String>,
   read_error: Option<String>,
+  speakers_error: Option<String>,
   stop_message: String,
 }
 
@@ -91,12 +100,22 @@ impl ReviewState {
       Ok(entries) => (entries, None),
       Err(error) => (Vec::new(), Some(format!("{error:#}"))),
     };
+    let (speakers, speakers_error) = match SessionSpeakers::load_for_session(&session_dir) {
+      Ok(speakers) => (speakers, None),
+      Err(error) => (
+        SessionSpeakers::default(),
+        Some(format!("speakers.json: {error:#}")),
+      ),
+    };
     let count = entries.len();
-    let (lines, headers) = build_review_lines(&tracks, &entries, &started_at);
+    let (lines, headers) = build_review_lines(&tracks, &entries, &started_at, &speakers);
     Self {
       session_dir,
       transcript_file,
       tracks,
+      started_at,
+      entry_list: entries,
+      speakers,
       notes,
       lines,
       headers,
@@ -109,8 +128,39 @@ impl ReviewState {
       dropped,
       problem,
       read_error,
+      speakers_error,
       stop_message,
     }
+  }
+
+  /// Reloads `speakers.json` and rebuilds the review lines when a manual edit changes
+  /// the identity map. A corrupt file keeps the last good map and records the error; a
+  /// removed file falls back to legacy/local labels. The error clears once the file
+  /// loads again.
+  fn refresh_speakers(&mut self) {
+    let speakers = match SessionSpeakers::load_for_session(&self.session_dir) {
+      Ok(speakers) => {
+        self.speakers_error = None;
+        speakers
+      }
+      Err(error) => {
+        self.speakers_error = Some(format!("speakers.json: {error:#}"));
+        return;
+      }
+    };
+    if speakers == self.speakers {
+      return;
+    }
+    self.speakers = speakers;
+    let (lines, headers) = build_review_lines(
+      &self.tracks,
+      &self.entry_list,
+      &self.started_at,
+      &self.speakers,
+    );
+    self.lines = lines;
+    self.headers = headers;
+    self.width = 0;
   }
 
   /// Measures the pane: re-wraps only when the width changed (a terminal resize) and then
@@ -216,14 +266,17 @@ fn format_local_time(started_at: &DateTime<Local>, offset_ms: u64) -> String {
 fn transcript_header_parts(
   entry: &TranscriptEntry,
   started_at: &DateTime<Local>,
+  speakers: &SessionSpeakers,
 ) -> (String, String) {
+  let name = speakers.resolve(
+    &entry.track_id,
+    &entry.speaker,
+    entry.speaker_id.as_deref(),
+    entry.speaker_name.as_deref(),
+  );
   (
     format_local_time(started_at, entry.start_ms),
-    format!(
-      "{}·{}",
-      track_qualifier(&entry.track_id),
-      entry.display_name()
-    ),
+    format!("{}·{}", track_qualifier(&entry.track_id), name),
   )
 }
 
@@ -234,6 +287,7 @@ fn build_review_lines(
   tracks: &[String],
   entries: &[TranscriptEntry],
   started_at: &DateTime<Local>,
+  speakers: &SessionSpeakers,
 ) -> (Vec<String>, Vec<Option<(String, String)>>) {
   let mut lines = Vec::new();
   let mut headers = Vec::new();
@@ -242,7 +296,7 @@ fn build_review_lines(
     headers.push(None);
     let mut shown = 0usize;
     for entry in entries.iter().filter(|entry| &entry.track_id == track) {
-      let (time, label) = transcript_header_parts(entry, started_at);
+      let (time, label) = transcript_header_parts(entry, started_at, speakers);
       lines.push(format!("{time} {label}"));
       headers.push(Some((time, label)));
       lines.push(entry.text.clone());
@@ -377,6 +431,7 @@ fn push_wrapped_styled(lines: &mut Vec<Line<'static>>, text: &str, width: usize,
 struct LiveTranscriptCache {
   width: usize,
   entries: Vec<TranscriptEntry>,
+  speakers: SessionSpeakers,
   rows: Vec<Line<'static>>,
 }
 
@@ -1112,16 +1167,19 @@ impl App {
     }
     if self.live_transcript_cache.width != transcript_width
       || self.live_transcript_cache.entries != snapshot.transcript
+      || self.live_transcript_cache.speakers != snapshot.speakers
     {
       let mut rows: Vec<Line<'static>> = Vec::new();
       for entry in &snapshot.transcript {
-        let (time, label) = transcript_header_parts(entry, &snapshot.started_at);
+        let (time, label) =
+          transcript_header_parts(entry, &snapshot.started_at, &snapshot.speakers);
         rows.extend(wrap_header_line(&time, &label, transcript_width));
         push_wrapped_styled(&mut rows, &entry.text, transcript_width, Style::default());
       }
       self.live_transcript_cache = LiveTranscriptCache {
         width: transcript_width,
         entries: snapshot.transcript.clone(),
+        speakers: snapshot.speakers.clone(),
         rows,
       };
     }
@@ -1169,10 +1227,12 @@ impl App {
       Mode::Picker | Mode::Review(_) => None,
       Mode::Recording(recorder) => {
         let shared = recorder.transcript_shared();
+        let session_dir = recorder.session_dir().to_path_buf();
+        let speakers = SessionSpeakers::load_for_session(&session_dir).unwrap_or_default();
         Some(RecordingSnapshot {
           elapsed: recorder.elapsed(),
           started_at: *recorder.started_at(),
-          session_dir: recorder.session_dir().to_path_buf(),
+          session_dir,
           tracks: recorder.tracks().to_vec(),
           live_split: recorder.live_split_enabled(),
           transcript_available: recorder.transcription_enabled(),
@@ -1180,6 +1240,7 @@ impl App {
             .as_ref()
             .map(|shared| shared.snapshot())
             .unwrap_or_default(),
+          speakers,
           transcript_dropped: shared.as_ref().map(|shared| shared.dropped()).unwrap_or(0),
           transcript_problem: shared.as_ref().and_then(|shared| shared.problem()),
           transcript_backlog_bytes: recorder.transcript_backlog_bytes(),
@@ -1217,6 +1278,7 @@ impl App {
     .areas(frame.area());
     let message = self.message.clone();
     if let Mode::Review(state) = &mut self.mode {
+      state.refresh_speakers();
       state.measure(
         (main_area.width as usize).saturating_sub(2),
         (main_area.height as usize).saturating_sub(2),
@@ -1244,6 +1306,12 @@ impl App {
         ));
       }
       if let Some(error) = &state.read_error {
+        info.push(Span::styled(
+          format!("  ! {error}"),
+          Style::default().fg(Color::Red),
+        ));
+      }
+      if let Some(error) = &state.speakers_error {
         info.push(Span::styled(
           format!("  ! {error}"),
           Style::default().fg(Color::Red),
@@ -1588,6 +1656,133 @@ mod tests {
     let mut state = review_state(dir, tracks, entries);
     state.measure(width, height);
     state
+  }
+
+  #[test]
+  fn review_resolves_names_from_session_speakers() {
+    let dir = transcript_dir("review-sidecar");
+    let entries = vec![
+      entry("01-mic", 0, "S1", None, "first"),
+      entry("02-out", 0, "S1", None, "second track"),
+    ];
+    write_transcript(&dir, &entries);
+    let path = crate::speaker_map::session_speakers_path(&dir);
+    let mut map = SessionSpeakers::default();
+    map.tracks.entry("01-mic".to_string()).or_default().insert(
+      "S1".to_string(),
+      crate::speaker_map::SpeakerLabelEntry {
+        speaker_id: Some("spk_0001".to_string()),
+        speaker_name: Some("Efren".to_string()),
+        speaker_score: Some(0.9),
+        source: crate::speaker_map::SpeakerSource::Manual,
+      },
+    );
+    map.tracks.entry("02-out".to_string()).or_default().insert(
+      "S1".to_string(),
+      crate::speaker_map::SpeakerLabelEntry {
+        speaker_id: Some("spk_0002".to_string()),
+        speaker_name: Some("Octavio".to_string()),
+        speaker_score: None,
+        source: crate::speaker_map::SpeakerSource::Manual,
+      },
+    );
+    map.save_atomic(&path).expect("save sidecar");
+
+    let mut state = ReviewState::new(
+      dir.clone(),
+      started_time(),
+      vec!["01-mic".to_string(), "02-out".to_string()],
+      Vec::new(),
+      0,
+      None,
+      "Recording saved".to_string(),
+    );
+    assert!(state.read_error.is_none(), "{:?}", state.read_error);
+    assert!(state.speakers_error.is_none(), "{:?}", state.speakers_error);
+    assert_eq!(state.lines[1], "14:05:09 01·Efren");
+    assert_eq!(state.lines[4], "14:05:09 02·Octavio");
+
+    // Editing the sidecar while review is open updates names without touching transcript.
+    map
+      .tracks
+      .get_mut("01-mic")
+      .unwrap()
+      .get_mut("S1")
+      .unwrap()
+      .speaker_name = Some("Efren (fixed)".to_string());
+    map.save_atomic(&path).expect("save edited sidecar");
+    state.refresh_speakers();
+    assert_eq!(state.lines[1], "14:05:09 01·Efren (fixed)");
+
+    // Corrupting the sidecar while review is open reports the error but keeps the last
+    // good names; repairing it clears the error.
+    std::fs::write(&path, "not json").unwrap();
+    state.refresh_speakers();
+    assert!(
+      state
+        .speakers_error
+        .as_deref()
+        .unwrap_or("")
+        .contains("speakers.json"),
+      "{:?}",
+      state.speakers_error
+    );
+    assert_eq!(state.lines[1], "14:05:09 01·Efren (fixed)");
+    map.save_atomic(&path).expect("save repaired sidecar");
+    state.refresh_speakers();
+    assert!(state.speakers_error.is_none(), "{:?}", state.speakers_error);
+
+    // Corrupt sidecar falls back to the local label when opening review.
+    std::fs::write(&path, "not json").unwrap();
+    let mut broken = ReviewState::new(
+      dir.clone(),
+      started_time(),
+      vec!["01-mic".to_string()],
+      Vec::new(),
+      0,
+      None,
+      "Recording saved".to_string(),
+    );
+    assert!(broken.read_error.is_none(), "{:?}", broken.read_error);
+    assert!(
+      broken
+        .speakers_error
+        .as_deref()
+        .unwrap_or("")
+        .contains("speakers.json"),
+      "{:?}",
+      broken.speakers_error
+    );
+    assert_eq!(broken.lines[1], "14:05:09 01·S1");
+    map
+      .save_atomic(&path)
+      .expect("repair sidecar while review open");
+    broken.refresh_speakers();
+    assert!(
+      broken.speakers_error.is_none(),
+      "{:?}",
+      broken.speakers_error
+    );
+    assert_eq!(broken.lines[1], "14:05:09 01·Efren (fixed)");
+
+    // Legacy embedded fields still resolve when no sidecar entry exists.
+    let legacy_dir = transcript_dir("review-sidecar-legacy");
+    write_transcript(
+      &legacy_dir,
+      &[entry("01-mic", 0, "S2", Some("Legacy Ada"), "legacy")],
+    );
+    let legacy = ReviewState::new(
+      legacy_dir.clone(),
+      started_time(),
+      vec!["01-mic".to_string()],
+      Vec::new(),
+      0,
+      None,
+      "Recording saved".to_string(),
+    );
+    assert_eq!(legacy.lines[1], "14:05:09 01·Legacy Ada");
+    let _ = std::fs::remove_dir_all(legacy_dir);
+    let _ = std::fs::remove_dir_all(dir);
   }
 
   #[test]

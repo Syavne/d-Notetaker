@@ -181,6 +181,7 @@ notes/
     │   └── interventions/
     │       └── 000001_S1_000000040ms.wav
     ├── transcript.jsonl                      # one JSON object per recognized turn
+    ├── speakers.json                         # mutable per-track label -> identity map
     └── native.log                            # timestamped transcribe-cpp / ggml diagnostics
 ```
 
@@ -190,9 +191,8 @@ notes/
   safety backup even when interventions are produced.
 - `transcript.jsonl` sits in the session directory, is created on the first recognized
   turn, and holds one JSON object per line: `track_id`, `file` (the intervention WAV),
-  `speaker` (`S1..Sn`/`U`), `speaker_id`/`speaker_name`/`speaker_score` (only when the
-  speaker store matched), `start_ms`, `duration_ms`, `lang`, `lang_prob`, optional
-  `in_scope_prob` (mass on `en`+`es`), and the provenance of the cut:
+  `speaker` (`S1..Sn`/`U`, the immutable track-local label), `start_ms`, `duration_ms`,
+  `lang`, `lang_prob`, optional `in_scope_prob` (mass on `en`+`es`), and the provenance of the cut:
   `turn_seq` (the intervention sequence that names the WAV), `segment_seq` (the VAD segment
   on that track, counting from 1 — a jump counts segments that produced no line),
   `gap_before_ms` (post-pad gap to the previous finalized turn on the same track, 0 for the
@@ -204,7 +204,38 @@ notes/
   line is written in one buffer and `sync_all`ed as it is appended (and again on stop), so a
   crash costs at most the line being written, even against power loss; a truncated final
   line is skipped when reading, and a failed append is rolled back so the file can never
-  gain a corrupt mid-file line.
+  gain a corrupt mid-file line. New lines omit `speaker_id`/`speaker_name`/`speaker_score`
+  (legacy lines with those optional fields still read and act as fallback).
+- `speakers.json` is the mutable session-level **speaker map** (distinct from the enrolled
+  store at `speakers/speakers.json`). It is created/updated by the transcript worker when
+  a turn carries a confident store match. Edit it only after recording stops (for example
+  while the Review screen is open, which reloads it as it changes); the transcript worker
+  owns the file during an active recording, so edits made while recording can be
+  overwritten and are not supported:
+  ```json
+  {
+    "version": 1,
+    "tracks": {
+      "01-radeon-high-definition-audio-controller": {
+        "S2": {
+          "speaker_id": "spk_0005",
+          "speaker_name": "Elvis Avelardo García Rosales",
+          "speaker_score": 0.81,
+          "source": "auto"
+        }
+      }
+    }
+  }
+  ```
+  Keys are `track_id` then local label (`S1..Sn`/`U`), so labels on different tracks never
+  collide. `source` is `auto` or `manual`; an omitted `source` defaults to `manual` (the
+  safest choice for hand-written entries), and auto updates never overwrite manual entries
+  or a better existing auto score. Only `speaker_id` (enrolled store profile) and/or
+  `speaker_name` are needed to name a label manually; the score is optional match evidence.
+  Writes are atomic via `speakers.json.tmp` + rename. The live transcript pane reloads the
+  worker's updates as the map changes and the review screen refreshes it while open; a
+  missing/corrupt map falls back to legacy transcript identity fields, then the local
+  label (a corrupt map is reported on the review info line and clears once fixed).
 - `native.log` sits in the session directory from the moment the recording starts and holds
   the `transcribe-cpp`/ggml diagnostics of that session (backend selection, weight
   memory-mapping and promotion, scheduler buffers, per-decode timings). Every physical line
@@ -268,17 +299,19 @@ notes/
   clip share 0.0131 vs 0.0037 for 40 vs 160 ms; on real meeting audio 9 of 608 interventions —
   1.5% — stay under the 500 ms language-ID floor), 10 s / 16 MiB island
   block cap) are embedded with in-process TitaNet-small via `sherpa-onnx` and assigned
-  anonymous per-track speaker labels `S1..Sn` (cosine match ≥0.55, new <0.45, uncertain
-  0.45–0.55; `U` with no confidence when embedding fails, the 64-speaker cap is hit,
+  anonymous per-track speaker labels `S1..Sn` (cosine match ≥0.60, new <0.45, uncertain
+  0.45–0.60; `U` with no confidence when embedding fails, the 64-speaker cap is hit,
   or a short unmatched island falls below cosine 0.05; new speakers have no fabricated
   confidence score). New speakers normally require either a ≥3 s single island or two
   similar unknown islands totaling ≥1 s from a bounded pending pool (max 8 candidates,
   cosine ≥0.45 to accumulate). A full pool replaces only its weakest candidate, and only
   with one measurably closer to promotion; a candidate the grown roster already covers
-  at ≥0.55 is dropped rather than promoted, and a new speaker folds in the prototypes of
+  at ≥0.60 is dropped rather than promoted, and a new speaker folds in the prototypes of
   matching candidates. Shorter unmatched islands are assigned to the nearest existing
   speaker with `uncertain` when cosine ≥0.05, keeping the roster from fragmenting. Up to
-  16 prototypes per speaker. An empty VAD gate close (≥700 ms silence) always ends
+  16 prototypes per speaker; each cluster also keeps a rolling normalized centroid updated
+  on every confident match, including after the prototype cap, and identity queries that
+  centroid. An empty VAD gate close (≥700 ms silence) always ends
   the turn, so same-speaker speech after a gate gap gets a new intervention file. One
   shared embedder extractor serializes ONNX calls across tracks. Intervention WAVs rotate
   at 300 s/256 MiB and use the same crash-safe writer. Queue overflow drops diarization
@@ -306,14 +339,18 @@ notes/
   unbounded ASR backlog
   (raw audio is complete and synced before that point). Transcription is off whenever live splitting is off, because turns
   come from the diarizer. Names come from the read-only STT-TTS store: the diarizer thread
-  compares a cluster's last ≤4 prototypes against the enrolled prototypes and labels a
-  turn with the enrolled name only at cosine ≥0.75. On the migrated store a centroid query
-  measures worst self-match 0.9181 / best cross-match 0.6244, and running the same
-  comparison the way production does (max over ≤4 prototypes) lifts the best cross score
-  to 0.6529, which the ignored `live_speakers` gate asserts stays ≥0.05 below the
-  threshold; otherwise the local `S1..Sn`/`U` label is kept and an unnamed enrolled profile
-  labels by its profile id. Duplicated sources (a mic plus the monitor it feeds) are transcribed
-  separately; duplicates are not collapsed.
+  compares a cluster's rolling normalized centroid against the enrolled prototypes and
+  labels it only when top-1 cosine ≥0.60 AND top-1 minus top-2 ≥0.10 (`MATCH_THRESHOLD` /
+  `MATCH_MARGIN`). The policy was calibrated on 2,814 corrected matched STT-TTS clips
+  (26,613 s; session-summary speaker corrections applied) grouped into 52 session-speaker
+  cluster centroids: zero wrong top-1 labels and 98.1% coverage at threshold 0.60 + margin
+  0.10. The migrated-store centroid band measures worst self 0.9181 / best cross 0.6244,
+  worst self margin 0.3464, and non-speech controls 0.11–0.14 (the ignored
+  `live_speakers` gate asserts every profile centroid matches under the policy and controls
+  do not). Identity is written to the mutable session `speakers.json` (see above) rather
+  than embedded in new transcript lines; manual entries override auto matching, and an
+  unnamed enrolled profile labels by its profile id. Duplicated sources (a mic plus the
+  monitor it feeds) are transcribed separately; duplicates are not collapsed.
 - **No conversion/compression:** files are uncompressed PCM WAV (or IEEE float WAV for
   `float32le`). Storage for a long call is roughly `rate × channels × bytes/sample ×
   duration`; check free space before multi-hour sessions.
@@ -398,8 +435,9 @@ formats/rates, silence, and noise.
 | `src/vad.rs` | WebRTC VAD detector (native-format 16 kHz mono copy), speech gate, pre-roll/pending buffers, RMS floor |
 | `src/diarization.rs` | In-process TitaNet/sherpa-onnx embedder, online speaker clusters, streaming island splitter, live intervention writer |
 | `src/transcribe.rs` | Pinned GGUF specs, model resolution/verification (size + cached sha256), WAV decode, 16 kHz mono conversion, language ID with `IN_SCOPE_LANGUAGES` mass and `pad_centered` floor pad, `Transcriber` seam over `transcribe-cpp` |
-| `src/speakers.rs` | Read-only STT-TTS speaker store loader (`speakers.json` + `prototypes.npz`) and cosine matcher |
-| `src/transcript.rs` | `TranscriptEntry`, crash-safe `transcript.jsonl` writer/reader, byte-bounded supervised transcript worker |
+| `src/speakers.rs` | Read-only STT-TTS speaker store loader (`speakers.json` + `prototypes.npz`) and centroid/threshold/margin cosine matcher |
+| `src/speaker_map.rs` | Mutable session `speakers.json` sidecar: per-track label identity, atomic writes, manual protection, auto improvement, legacy/local fallback |
+| `src/transcript.rs` | `TranscriptEntry`, crash-safe `transcript.jsonl` writer/reader, sidecar auto update, byte-bounded supervised transcript worker |
 | `src/native_log.rs` | Process-global `transcribe-cpp`/ggml log sink plus fd 2 pipe capture: bounded preview, per-session `native.log`, byte cap |
 | `src/recorder.rs` | Recorder orchestration, `parec` workers, supervised diarizer threads/bounded queue, transcript worker wiring, native log/stderr capture lifecycle, chunk rotation, status |
 | `src/tui.rs` | Ratatui picker/recording UI, live-split checkbox, transcript pane, transcript review screen, key handling |
@@ -422,11 +460,15 @@ formats/rates, silence, and noise.
 - Live speaker labels are anonymous and local to each track (`S1..Sn`, capped at 64);
   Enrolled names are read from a snapshot of the STT-TTS store and never written back:
   there is no enrollment, no name learning, and no voice matching across sessions.
-  Transcription requires live speaker splitting to be on. Mirrored sources (mic plus the
-  output monitor it feeds) produce duplicate transcript lines. Overlapping
-  speakers, very short interjections (<300 ms), same-speaker merging across a VAD gate
-  close, and speaker changes inside a pause-free island block are not reliably split.
-  Model loading failure disables interventions with a warning while raw chunks continue.
+  Identity is keyed by local label in `notes/<session>/speakers.json`, so a mixed cluster
+  can only carry one identity, auto entries keep the best-scoring auto match per label,
+  and manual corrections are edited in that JSON file after recording stops (no TUI
+  editor; live hand-edits during a recording are not supported). Transcription
+  requires live speaker splitting to be on. Mirrored sources (mic plus the output monitor
+  it feeds) produce duplicate transcript lines. Overlapping speakers, very short
+  interjections (<300 ms), same-speaker merging across a VAD gate close, and speaker
+  changes inside a pause-free island block are not reliably split. Model loading failure
+  disables interventions with a warning while raw chunks continue.
 - Raw workers can briefly contend with diarizer manifest updates on the shared manifest
   mutex during atomic fsyncs; they never wait for ONNX inference.
 - Fixed VAD parameters and chunk limits; SIGINT/SIGTERM/SIGHUP trigger graceful

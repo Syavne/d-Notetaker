@@ -67,12 +67,13 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
 | `src/wav.rs` | Native-format WAV writer, header patch on flush, `sync_data` every 2 s, 300 s / 256 MiB chunk constants |
 | `src/vad.rs` | `WebrtcVad` detector (native PCM → in-memory mono 16 kHz copy), `SpeechDetector` seam, `GateFrame { index, data, is_speech }`, RMS/dBFS per format, and `VadGate` state machine (pre-roll ring, candidate buffering, min utterance, RMS floor, trailing trim, flush) |
 | `src/transcribe.rs` | Pinned `GgufSpec`s, env/`models/`/HF-cache model resolution, size-always + cached-sha256 verification (stamp under `$XDG_CACHE_HOME/d-notetaker/model-checks`, keyed by path+size+mtime+a head/tail content fingerprint), WAV decode, in-memory 16 kHz mono `f32` conversion (20 min cap), language-ID session, `Transcriber` seam + `ParakeetTranscriber` (`n_threads` = 4 for ASR, 2 for language ID), `IN_SCOPE_LANGUAGES` mass and `pad_centered` language-ID floor pad |
-| `src/speakers.rs` | Read-only STT-TTS store loader (`speakers.json` + `prototypes.npz`: NPY v1/v2 headers, UTF-32 `<U8` ids, version/dim/`confirmed`/declared-count/finite guards, sha256 of both files) and max-cosine matcher (`MATCH_THRESHOLD = 0.75`, non-finite never matches); `store_dir_from_env` (`DNOTETAKER_SPEAKER_STORE`, default `./speakers`) |
-| `src/transcript.rs` | `TranscriptEntry`, append+flush-per-line `transcript.jsonl` writer (`sync_all` on stop), truncated-tail-tolerant reader, byte-bounded queue + supervised `transcript` worker, bounded live snapshot |
+| `src/speakers.rs` | Read-only STT-TTS store loader (`speakers.json` + `prototypes.npz`: NPY v1/v2 headers, UTF-32 `<U8` ids, version/dim/`confirmed`/declared-count/finite guards, sha256 of both files) and max-cosine matcher (`MATCH_THRESHOLD = 0.60`, `MATCH_MARGIN = 0.10`, non-finite never matches); `store_dir_from_env` (`DNOTETAKER_SPEAKER_STORE`, default `./speakers`) |
+| `src/speaker_map.rs` | Mutable session `speakers.json` sidecar: per-track/local-label identity entries (`speaker_id`/`speaker_name`/`speaker_score`/`source`), atomic tmp+rename writes, manual-entry protection, auto improvement, legacy/local display fallback |
+| `src/transcript.rs` | `TranscriptEntry`, append+flush-per-line `transcript.jsonl` writer (`sync_all` on stop), truncated-tail-tolerant reader, session sidecar auto update, byte-bounded queue + supervised `transcript` worker, bounded live snapshot |
 | `src/native_log.rs` | Process-global `transcribe-cpp`/ggml log sink (`transcribe_log_set`) plus fd 2 pipe capture (`capture_stderr`): testable `Bus`, bounded pre-session preview, per-session `native.log`, 4 MiB byte cap |
-| `src/diarization.rs` | `SherpaSpeakerEmbedder` (TitaNet-small ONNX), `SpeakerEmbedder` seam, online per-track speaker clusters, streaming `LiveSplitter` (islands, pauses, padding, intervention rotation), intervention writer |
+| `src/diarization.rs` | `SherpaSpeakerEmbedder` (TitaNet-small ONNX), `SpeakerEmbedder` seam, online per-track speaker clusters with rolling centroid identity, streaming `LiveSplitter` (islands, pauses, padding, intervention rotation), intervention writer |
 | `src/recorder.rs` | `Recorder::start_with_options`/`stop`, one `parec` child + supervised raw worker per source, bounded diarizer channel + supervised diarizer thread, raw-first writes, checked frame allocation, VAD wiring, native log/stderr capture lifecycle, chunk rotation, track status atomics |
-| `src/tui.rs` | Picker/recording screens, live-split checkbox under sources, transcript pane, `Mode::Review` review screen, key handling, virtual-sink lifecycle, signal-hook shutdown flag, fake-Pulse state tests |
+| `src/tui.rs` | Picker/recording screens, live-split checkbox under sources, transcript pane and `Mode::Review` resolving names from the session `speakers.json` sidecar with legacy/local fallback, key handling, virtual-sink lifecycle, signal-hook shutdown flag, fake-Pulse state tests |
 | `tests/live_pulse.rs` | Ignored end-to-end Pulse test: virtual sink ensure/teardown, noise/tone playback into isolated sink, WebRTC VAD capture, raw chunk + finalized intervention checks, second session playing two utterances and asserting two `transcript.jsonl` lines whose `split_reason` proves both line-ends (`segment_close` for the utterance that finished before stop, `session_end` for the turn the stop flush closed) |
 | `tests/live_transcribe.rs` | Ignored pinned-GGUF ASR check against `tests/fixtures/asr/` (exact EN/ES text and language, in-scope mass, sub-floor padding through `ParakeetTranscriber`) |
 | `tests/live_speakers.rs` | Ignored real-store matcher check reporting self/cross score bands and unmatched controls |
@@ -130,21 +131,29 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   `notes/<YYYY-MM-DD_HH-MM-SS>[-N]/<NN>-<slug>/<seq:06>_<start_ms:09>ms.wav`,
   `<NN>-<slug>/interventions/<seq:06>_<speaker>_<start_ms:09>ms.wav`, and the session-level
   `transcript.jsonl` (created on the first recognized turn; one JSON object per line with
-  `track_id`, `file`, `speaker`, optional `speaker_id`/`speaker_name`/`speaker_score`,
-  `start_ms`, `duration_ms`, `lang`, `lang_prob`, optional `in_scope_prob`, optional
-  provenance `turn_seq` (the intervention sequence that names the WAV), `segment_seq` (the
-  VAD segment on that track from 1; a jump counts segments that produced no line),
-  `gap_before_ms` (post-pad gap to the previous finalized turn on the same track, 0 for the
-  first turn and for contiguous files — not necessarily to the previous line, because a turn
-  with empty recognition or a queue drop writes none) and `split_reason` (why the line
-  ended: `speaker_change`, `pause` (only reachable with a non-default `merge_gap_ms` below
-  the VAD silence window), `rotation`, `segment_close`, `session_end`); those four are
-  absent in files written before they existed, and lines written now always carry them),
-  `text`), and the session-level
-  `native.log` (that session's `transcribe-cpp`/ggml diagnostics and captured fd 2 writes,
-  one `UTC-ms stamp level [source] message` physical line per message/fragment; diagnostic
-  only and never read back). Local and UTC
-  session start times are stored in `manifest.json`.
+  `track_id`, `file`, `speaker` (immutable track-local `S1..Sn`/`U` label), `start_ms`,
+  `duration_ms`, `lang`, `lang_prob`, optional `in_scope_prob`, optional provenance
+  `turn_seq` (the intervention sequence that names the WAV), `segment_seq` (the VAD segment
+  on that track from 1; a jump counts segments that produced no line), `gap_before_ms`
+  (post-pad gap to the previous finalized turn on the same track, 0 for the first turn and
+  for contiguous files — not necessarily to the previous line, because a turn with empty
+  recognition or a queue drop writes none) and `split_reason` (why the line ended:
+  `speaker_change`, `pause` (only reachable with a non-default `merge_gap_ms` below the VAD
+  silence window), `rotation`, `segment_close`, `session_end`); those four are absent in
+  files written before they existed, and lines written now always carry them), and `text`.
+  New lines omit `speaker_id`/`speaker_name`/`speaker_score`; those legacy optional fields
+  are still read from older files. Identity lives in the mutable session-level speaker map
+  `speakers.json` (`version: 1`, `tracks.<track_id>.<local_label>` entries with optional
+  `speaker_id`, `speaker_name`, `speaker_score` and `source: auto|manual`; omitted `source`
+  means manual). The sidecar is written atomically via `speakers.json.tmp` + rename, auto
+  updates only improve an existing auto entry and never overwrite manual entries, and a
+  missing/corrupt sidecar falls back to legacy embedded fields then the local label.
+  Hand-editing is supported only for stopped sessions (including while Review is open):
+  the transcript worker owns the file during an active recording and live edits are not
+  supported. Also the session-level `native.log` (that session's `transcribe-cpp`/ggml diagnostics and
+  captured fd 2 writes, one `UTC-ms stamp level [source] message` physical line per
+  message/fragment; diagnostic only and never read back). Local and UTC session start
+  times are stored in `manifest.json`.
 - **Raw chunks are mandatory; live speaker splitting is best effort and asynchronous.**
   Raw workers write raw chunks first and never wait on ONNX inference; manifest updates
   still share a mutex and brief fsync contention with diarizer metadata is possible.
@@ -156,18 +165,20 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   0.0299 and an under-500 ms clip share of 0.0131 vs 0.0037 for 40 vs 160 ms, and 160 ms
   failed the strictly-better-F1 rule; on real meeting audio 9/608 interventions (1.5%) stay
   under the 500 ms language-ID floor),
-  island cap 10 s/16 MiB, intervention rotation 300 s/256 MiB, match 0.55/new 0.45,
-  uncertain 0.45–0.55, single-island mint ≥3000 ms or two similar unknown islands
+  island cap 10 s/16 MiB, intervention rotation 300 s/256 MiB, match 0.60/new 0.45,
+  uncertain 0.45–0.60, single-island mint ≥3000 ms or two similar unknown islands
   totaling ≥1000 ms via pending pool (max 8 candidates, match ≥0.45; a full pool
   replaces only its weakest member, ranked by progress toward both mint gates
   (`min(islands/min_new_speaker_islands, speech_ms/min_new_speaker_ms)`), and only for
-  a strictly closer newcomer; a candidate the grown roster already covers at ≥0.55 is
+  a strictly closer newcomer; a candidate the grown roster already covers at ≥0.60 is
   dropped instead of promoted; minting folds the prototypes of roster-uncovered
-  candidates matching ≥0.55 into the new speaker and keeps one whose prototypes did not
+  candidates matching ≥0.60 into the new speaker and keeps one whose prototypes did not
   fit the 16-prototype cap), short unmatched fallback to nearest existing if cosine
   ≥0.05 else `U`, prototypes max 16, clusters max 64, new and `U` speakers confidence
-  `None`). A VAD gate close always ends the current intervention; same-speaker merging
-  does not cross segments.
+  `None`). Each cluster also tracks a rolling centroid sum/count updated on every
+  confidently matched embedding (including after the 16-prototype cap), so identity never
+  freezes on early prototypes. A VAD gate close always ends the current intervention;
+  same-speaker merging does not cross segments.
   One shared embedder mutex serializes ONNX calls across tracks. Queue overflow/embedding
   failure sets a track problem (first problem retained) but must not interrupt raw
   recording; `LiveSplitter::drop` avoids re-entry while panicking. A missing/broken model
@@ -212,16 +223,21 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   and counts the rest, so stop never waits on an unbounded ASR backlog (one in-flight turn
   cannot be interrupted); a leaked sender can only delay the poll loop, never hang it. Transcript problems are warnings shown in the TUI, never stop failures, and
   transcription is disabled with a warning when the pinned model, live splitting, or the
-  option is off. Speaker names are read-only: the diarizer thread matches a cluster's last
-  `MAX_IDENTITY_PROTOTYPES = 4` prototypes against `speakers/` and overrides the local
-  label only at cosine ≥0.75 (the ignored `live_speakers` gate asserts the threshold sits
-  ≥0.05 inside both the centroid band `0.6244..0.9181` and the production-shaped
-  max-over-≤4 band, whose best cross score is 0.6529). Store loading validates version,
-  dimension, `confirmed` status, declared versus loaded prototype counts and finite
-  values, and reports the sha256 of both files; a non-finite score never matches. Nothing
-  is written to the store and no enrollment exists. `Recorder::notes` (live splitting, the
-  sha256 of both store files, and every "… off: reason") is rendered as the review screen's
-  status line, so a disabled feature always reaches the operator with its reason.
+  option is off. Speaker identity is read-only against the enrolled store: the diarizer
+  thread matches a cluster's rolling normalized centroid against `speakers/` and labels it
+  only when top-1 cosine ≥ `0.60` AND top-1 minus top-2 ≥ `0.10` (`MATCH_THRESHOLD` /
+  `MATCH_MARGIN`; calibrated on 2,814 corrected STT-TTS clips → 52 session-speaker
+  centroids, zero wrong top-1 labels at 98.1% coverage; migrated-store centroid band
+  self 0.9181 / cross 0.6244, worst self margin 0.3464, negative controls 0.11–0.14).
+  Identity is written to the mutable session `speakers.json` sidecar by the transcript
+  worker for recognized turns; auto entries only update on a higher score and never
+  overwrite `source: manual`; missing/corrupt sidecar falls back to legacy embedded fields
+  then the local label. Store loading validates version, dimension, `confirmed` status,
+  declared versus loaded prototype counts and finite values, and reports the sha256 of
+  both files; a non-finite score never matches. Nothing is written to the enrolled store
+  and no enrollment exists. `Recorder::notes` (live splitting, the sha256 of both store
+  files, and every "… off: reason") is rendered as the review screen's status line, so a
+  disabled feature always reaches the operator with its reason.
 - **Native ASR/ggml diagnostics never touch the terminal; they go to the session file.**
   `transcribe-cpp` and ggml route load/run chatter (backend choice, weight mmap/promotion,
   scheduler buffers, per-decode timings) through one process-global C sink whose default is
@@ -281,7 +297,8 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   `TRANSCRIPT_SHUTDOWN_BUDGET` has to drain before it drops the newest turns — the drop
   counter, not this gauge, is the loss indicator; each turn renders a local wall-clock
   header line (session local start + `start_ms`, `HH:MM:SS`, cyan) with the track-qualified
-  speaker label (yellow), then the transcript text below it, both wrapped to the pane width so
+  speaker label (yellow; names resolved from the session `speakers.json`, re-read on change,
+  with legacy/local fallback), then the transcript text below it, both wrapped to the pane width so
   long text is never clipped; the pane follows the newest turns until `↑`/`↓` or
   `PgUp`/`PgDn` scroll the history by wrapped row/page, with `↓`/`PgDn` back at the last
   page resuming auto-follow (no mouse support); the picker checkbox keeps showing
@@ -290,7 +307,7 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   finalizes all open chunks and `sync_all`s `transcript.jsonl`.
 - Review (`Mode::Review`): per-track transcript of the session that just ended with the
   same two-line turn layout (local wall-clock `HH:MM:SS` in cyan + track-qualified label
-  in yellow, then text), pre-wrapped into the pane's display rows so `↑/↓` step one whole transcript line
+  in yellow resolved from `speakers.json` with legacy/local fallback, then text), pre-wrapped into the pane's display rows so `↑/↓` step one whole transcript line
   and `End` always lands on the newest line; `PgUp`/`PgDn` one page, `Home`/`End` jump,
   `Enter`/`Esc` back to the picker, `q`/`Ctrl-C` quit. A status line above the list shows `Recorder::notes`. A dropped-lines counter, transcript problem, or unreadable/corrupt
   transcript is reported on the review info line instead of failing the stop.
@@ -311,9 +328,12 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   there is no STT-TTS runtime, no enrollment, and no cross-session voice matching, so
   unmatched speakers keep anonymous per-track `S1..Sn` labels capped at 64. Transcription
   requires live splitting, and mirrored sources (a mic plus the monitor it feeds) produce
-  duplicate transcript lines. Identity is recomputed per turn from a cluster's current
-  prototypes with no stickiness and no runner-up margin, so a drifting cluster can change
-  name mid-session. The live TUI snapshot is capped at `TRANSCRIPT_SNAPSHOT_TAIL` entries
+  duplicate transcript lines. Session identity is label-keyed in
+  `notes/<session>/speakers.json`: a mixed cluster can only carry one identity, auto
+  entries keep only the best-scoring auto match per label, and manual corrections are
+  edited in the JSON file after recording stops (no TUI editor; live hand-edits while
+  recording are not supported); there is still no enrollment, no name learning,
+  and no cross-session voice matching. The live TUI snapshot is capped at `TRANSCRIPT_SNAPSHOT_TAIL` entries
   (the transcript file keeps everything). Models are never downloaded at runtime; `models/` and
   `speakers/` are gitignored; the native crates stay pinned with `=` because they must link
   in one binary. Model asset facts (file name, size, sha256, license) live only in

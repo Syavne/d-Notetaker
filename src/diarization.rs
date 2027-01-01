@@ -21,7 +21,7 @@ pub const PAD_MS: u64 = 40;
 pub const MAX_ISLAND_MS: u64 = 10_000;
 pub const MAX_INTERVENTION_MS: u64 = 300_000;
 pub const MAX_INTERVENTION_BYTES: u64 = 256 * 1024 * 1024;
-pub const THRESHOLD_ID: f32 = 0.55;
+pub const THRESHOLD_ID: f32 = 0.60;
 pub const THRESHOLD_NEW: f32 = 0.45;
 pub const MIN_NEW_SPEAKER_MS: u64 = 1000;
 pub const MAX_PROTOTYPES: usize = 16;
@@ -29,9 +29,6 @@ pub const MIN_NEW_SPEAKER_ISLANDS: usize = 2;
 pub const SINGLE_ISLAND_MINT_MS: u64 = 3000;
 pub const PENDING_MATCH_THRESHOLD: f32 = 0.45;
 pub const SHORT_ASSIGN_FLOOR: f32 = 0.05;
-/// How many cluster prototypes are compared against the enrolled speaker store when a
-/// turn is published. Keeps the store comparison at O(4 x store vectors) per turn.
-pub const MAX_IDENTITY_PROTOTYPES: usize = 4;
 
 pub fn default_model_path() -> PathBuf {
   std::env::var_os(MODEL_ENV)
@@ -201,6 +198,67 @@ struct FrameSamples {
 struct SpeakerCluster {
   label: String,
   prototypes: Vec<Vec<f32>>,
+  /// Running sum and count of every confidently assigned unit embedding, including
+  /// matches after `prototypes` hits its cap. Identity queries use the normalized
+  /// centroid, so the last-4 slice can never freeze on early evidence.
+  centroid_sum: Vec<f64>,
+  centroid_count: u64,
+}
+
+impl SpeakerCluster {
+  fn new(label: String, prototypes: Vec<Vec<f32>>) -> Self {
+    let dim = prototypes.first().map_or(0, Vec::len);
+    let mut centroid_sum = vec![0.0f64; dim];
+    let mut centroid_count = 0u64;
+    for prototype in &prototypes {
+      if prototype.len() != dim {
+        continue;
+      }
+      for (sum, value) in centroid_sum.iter_mut().zip(prototype) {
+        *sum += f64::from(*value);
+      }
+      centroid_count += 1;
+    }
+    Self {
+      label,
+      prototypes,
+      centroid_sum,
+      centroid_count,
+    }
+  }
+
+  fn add_centroid_sample(&mut self, embedding: &[f32]) {
+    if self.centroid_sum.len() != embedding.len() {
+      return;
+    }
+    for (sum, value) in self.centroid_sum.iter_mut().zip(embedding) {
+      *sum += f64::from(*value);
+    }
+    self.centroid_count += 1;
+  }
+
+  /// Unit-normalized mean of the cluster's confidently assigned embeddings.
+  fn centroid(&self) -> Option<Vec<f32>> {
+    if self.centroid_count == 0 || self.centroid_sum.is_empty() {
+      return None;
+    }
+    let norm = self
+      .centroid_sum
+      .iter()
+      .map(|value| value * value)
+      .sum::<f64>()
+      .sqrt();
+    if !norm.is_finite() || norm <= 1e-9 {
+      return None;
+    }
+    Some(
+      self
+        .centroid_sum
+        .iter()
+        .map(|value| (*value / norm) as f32)
+        .collect(),
+    )
+  }
 }
 
 struct PendingSpeaker {
@@ -454,21 +512,17 @@ impl LiveSplitter {
     self
   }
 
-  /// Best enrolled-profile match for one local label, from that cluster's most recent
-  /// prototypes (at most [`MAX_IDENTITY_PROTOTYPES`]). Runs on the diarizer thread, so
-  /// the transcript worker never re-embeds or re-compares.
+  /// Best enrolled-profile match for one local label from the cluster's rolling
+  /// centroid. Runs on the diarizer thread, so the transcript worker never re-embeds or
+  /// re-compares.
   fn matched_identity(&self, label: &str) -> Option<SpeakerMatch> {
     let store = self.speaker_store.as_ref()?;
     let cluster = self
       .clusters
       .iter()
       .find(|cluster| cluster.label == label)?;
-    let keep = cluster.prototypes.len().min(MAX_IDENTITY_PROTOTYPES);
-    if keep == 0 {
-      return None;
-    }
-    let prototypes = cluster.prototypes[cluster.prototypes.len() - keep..].to_vec();
-    store.best_match(&prototypes)
+    let centroid = cluster.centroid()?;
+    store.best_match(&[centroid])
   }
 
   fn set_problem(&self, message: impl Into<String>) {
@@ -739,10 +793,9 @@ impl LiveSplitter {
       prototypes.truncate(self.config.max_prototypes);
     }
     let label = format!("S{}", self.clusters.len() + 1);
-    self.clusters.push(SpeakerCluster {
-      label: label.clone(),
-      prototypes,
-    });
+    self
+      .clusters
+      .push(SpeakerCluster::new(label.clone(), prototypes));
     Some(label)
   }
 
@@ -780,6 +833,8 @@ impl LiveSplitter {
       && best_score >= self.config.threshold_id
     {
       let label = self.clusters[index].label.clone();
+      // Identity evidence rolls forward even after the prototype cap is reached.
+      self.clusters[index].add_centroid_sample(&embedding);
       if self.clusters[index].prototypes.len() < self.config.max_prototypes && best_score < 0.95 {
         self.clusters[index].prototypes.push(embedding);
       }
@@ -2030,6 +2085,121 @@ mod tests {
       event.matched_score
     );
     assert!(shared.problem().is_none(), "{:?}", shared.problem());
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(store_dir).unwrap();
+  }
+
+  /// Raising the confident-match threshold from 0.55 to 0.60 keeps an adjacent voice
+  /// out of the incumbent cluster's prototype set: B is uncertain S1 (not added), so D
+  /// falls below the new-speaker band against A and mints S2 instead of matching B.
+  #[test]
+  fn similar_voices_do_not_collapse_into_one_cluster() {
+    let root = temp_root("threshold-separation");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let b_norm = 0.814_615_6_f32;
+    let d_norm = 0.898_f32;
+    let embedder = Arc::new(SequenceEmbedder {
+      vectors: Mutex::new(vec![
+        vec![1.0, 0.0, 0.0, 0.0],
+        vec![0.58, b_norm, 0.0, 0.0],
+        vec![0.44, d_norm, 0.0, 0.0],
+        vec![0.44, d_norm, 0.0, 0.0],
+      ]),
+    });
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      embedder,
+      manifest.clone(),
+      0,
+      track_id,
+      shared,
+      test_config(),
+    );
+    let mut index = 0u64;
+    for _ in 0..4 {
+      push_run(&mut splitter, &mut index, 20, 0.6, true);
+      splitter.end_segment().unwrap();
+    }
+    let speakers: Vec<String> = manifest.snapshot().tracks[0]
+      .interventions
+      .iter()
+      .map(|item| item.speaker.clone())
+      .collect();
+    assert_eq!(
+      speakers,
+      vec!["S1", "S1", "S2", "S2"],
+      "0.58 similarity must not add B to S1 and D must mint its own cluster"
+    );
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  /// Identity queries the rolling centroid, so a confident match arriving after the
+  /// prototype cap still moves the cluster toward the enrolled profile.
+  #[test]
+  fn identity_survives_prototype_cap_with_rolling_centroid() {
+    let store_dir = temp_root("identity-rolling-store");
+    let json = serde_json::json!({
+      "version": 1,
+      "next_id": 2,
+      "last_mint_ts": 0,
+      "speakers": { "spk_0001": { "name": "Ada Q", "status": "confirmed", "prototypes": 1 } }
+    });
+    fs::write(
+      store_dir.join(crate::speakers::STORE_JSON),
+      json.to_string(),
+    )
+    .unwrap();
+    let ids = crate::speakers::write_npy_ids(&["spk_0001"], 8, false);
+    let p_norm = 0.866_025_4_f32;
+    let vectors = crate::speakers::write_npy_f4(&[vec![0.5, p_norm, 0.0, 0.0]], 4, false);
+    crate::speakers::write_npz(
+      &store_dir.join(crate::speakers::PROTOTYPES_NPZ),
+      &ids,
+      &vectors,
+    )
+    .unwrap();
+    let store = Arc::new(crate::speakers::SpeakerStore::load(&store_dir, 4).expect("test store"));
+
+    let root = temp_root("identity-rolling-turn");
+    let (manifest, track_id) = manifest_for(&root);
+    let shared = Arc::new(TrackShared::new());
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    let e2_norm = 0.714_142_8_f32;
+    let embedder = Arc::new(SequenceEmbedder {
+      vectors: Mutex::new(vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.7, e2_norm, 0.0, 0.0]]),
+    });
+    let config = DiarizationConfig {
+      max_prototypes: 1,
+      ..DiarizationConfig::default()
+    };
+    let mut splitter =
+      LiveSplitter::new(spec(), 20, embedder, manifest, 0, track_id, shared, config)
+        .with_turn_sink(channel_sink(tx))
+        .with_speaker_store(store);
+    let mut index = 0u64;
+    push_run(&mut splitter, &mut index, 20, 0.6, true);
+    splitter.end_segment().unwrap();
+    push_run(&mut splitter, &mut index, 20, 0.6, true);
+    splitter.end_segment().unwrap();
+    let events: Vec<FinalizedTurn> = rx.try_iter().collect();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(
+      events[0].matched_id.is_none(),
+      "the first prototype alone is below the match threshold: {events:?}"
+    );
+    assert_eq!(events[1].speaker, "S1");
+    assert_eq!(
+      events[1].matched_id.as_deref(),
+      Some("spk_0001"),
+      "the second confident embedding rolls the centroid into the enrolled profile: {events:?}"
+    );
+    assert_eq!(events[1].matched_name.as_deref(), Some("Ada Q"));
+    assert!(
+      events[1].matched_score.is_some_and(|score| score > 0.75),
+      "{events:?}"
+    );
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(store_dir).unwrap();
   }

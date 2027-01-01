@@ -430,6 +430,10 @@ fn live_virtual_sink_and_tone_capture() {
       "unexpected speaker label {}",
       line.speaker
     );
+    assert!(
+      line.speaker_id.is_none() && line.speaker_name.is_none() && line.speaker_score.is_none(),
+      "new transcript lines defer identity to the session speakers.json sidecar: {line:?}"
+    );
     let raw = fs::read_to_string(&transcript_path).expect("raw transcript bytes");
     assert_eq!(
       raw.lines().count(),

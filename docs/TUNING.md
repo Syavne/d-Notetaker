@@ -84,7 +84,7 @@ parameters without rebuilding.
 
 | Field | Tuned value | Purpose |
 |---|---:|---|
-| `threshold_id` | 0.55 | Cosine score required to confidently match an existing speaker |
+| `threshold_id` | 0.60 | Cosine score required to confidently match an existing speaker (restored from 0.55 after native live replay; see below) |
 | `threshold_new` | 0.45 | Below this, an island is unmatched and goes to pending/new-speaker logic |
 | `short_assign_floor` | 0.05 | Minimum similarity to assign an unmatched short island to the nearest existing speaker |
 | `single_island_mint_ms` | 3000 | A single unknown island at least this long may mint a new speaker |
@@ -152,8 +152,11 @@ during this tuning pass; all comparisons used the same VAD gates and chunk bound
      (`min(islands/min_new_speaker_islands, speech/min_new_speaker_ms)`) so a candidate
      one short island from promotion is not discarded for a fresh 400 ms island;
    - lowering `threshold_id` from 0.60 to 0.55 reduced the uncertain band without
-     increasing degradation; lowering `threshold_new` below 0.45 (e.g. 0.35) increased
-     speaker error and DER, so `threshold_new` stayed 0.45;
+     increasing degradation on this benchmark and was initially adopted; lowering
+     `threshold_new` below 0.45 (e.g. 0.35) increased speaker error and DER, so
+     `threshold_new` stayed 0.45. Later native-session replay showed 0.55 collapsed two
+     voices into one cluster, so the default returned to 0.60 while keeping `threshold_new`
+     at 0.45 (see *Native-session cluster purity and identity repair* below);
    - raising `max_prototypes` to 16 slightly improved cluster count and boundary F1 with
      negligible DER change; `max_speakers` raised to 64 removes artificial `U` pressure
      for long meetings;
@@ -167,92 +170,129 @@ during this tuning pass; all comparisons used the same VAD gates and chunk bound
    caused the 4.14 s second speaker to sit in `U`; 3000 ms was chosen to preserve this
    case while still filtering short outliers.
 
+5. **Native-session cluster purity and identity repair:** replaying the finalized chunks of
+   the live session `notes/2027-01-01_16-33-07` through the production VAD/splitter gave
+   159 speech islands; at `threshold_id=0.55` the online clusters placed 150 of them in one
+   `S2` cluster. Raising `threshold_id` to `0.60` split the two dominant voices into
+   separate clusters (98% nearest-enrolled-profile agreement for the dominant cluster),
+   while the 6-session benchmark moved modestly against `threshold_id=0.55` with the same
+   retention rules: DER 3.25% vs 3.2%, speaker accuracy 97.6% vs 97.6%, boundary F1 51.4%
+   vs 53.0%, predicted clusters 4.5 vs 4.0, uncertain 21.4% vs 15% (see *Results*). The
+   tradeoff is a wider uncertain band and a slightly higher cluster count, accepted to stop
+   merging distinct voices.
+
+   Identity was separately repaired. `matched_identity` previously used only a cluster's
+   last ≤4 prototypes; after `MAX_PROTOTYPES=16` filled early, later evidence could never
+   update the name (`S2` froze at 0.7135 < 0.75 while later islands individually scored
+   0.80+). Each cluster now keeps a rolling centroid sum/count updated on every confident
+   match, including after the prototype cap, and matches that normalized centroid against
+   the store with `MATCH_THRESHOLD=0.60` AND `MATCH_MARGIN=0.10`. Calibration used all
+   available matched STT-TTS audio with existing WAVs in sessions carrying session-summary
+   corrections, applying the corrected speaker ranges recorded in
+   `session-summary.svg`/`content.json` and excluding mixed/unresolved or unmapped
+   corrected segments (2,814 of 2,909 clips, 26,613 s, 52 session-speaker cluster
+   centroids): zero wrong top-1 labels at 98.1% coverage. The
+   migrated-store centroid band remains worst self 0.9181 / best cross 0.6244, worst self
+   margin 0.3464, and synthetic tone/noise controls 0.11–0.14. Identity is persisted in
+   the mutable per-session `speakers.json` keyed by `(track_id, local_label)`; new
+   `transcript.jsonl` lines keep only the local `speaker` label, legacy embedded identity
+   fields remain readable as fallback, and manual sidecar entries are never overwritten by
+   auto updates. Hand-edits are for stopped sessions (including while Review is open); the
+   transcript worker owns the file during an active recording.
+
 ## Results
 
-These numbers come from the tuning pass at `22901d5`/`1c00dec` with the parameters
-adopted in item 3 of *Tuning process and observations* as they stood then, i.e. before
-the pending-pool retention rules (mint-time folding, roster re-check, progress-ranked
-eviction) were added. The follow-up subsection below re-measures the same corpus with
-those rules in force.
+These numbers compare the pre-tuning Baseline from the pass at `22901d5`/`1c00dec`
+(parameters before the pending-pool retention rules) with a Current run using the shipped
+defaults (`threshold_id=0.60`, retention rules, rolling-centroid identity) on the same
+six sessions (498 turns, 111 min). The earlier `threshold_id=0.55` measurements remain
+only as labeled historical columns in *Follow-up: pending-pool retention rules*.
+
+Reproduce the current run:
+
+```sh
+cargo build --release --example diarize_bench
+python3 tools/diarization/evaluate.py \
+  --benchmark notes/tuning-benchmark/benchmark.json \
+  --runner target/release/examples/diarize_bench \
+  --outputs notes/tuning-outputs/identity-th60-fresh \
+  --out notes/tuning-outputs/identity-th60-fresh-metrics.json \
+  --collar-ms 250
+```
 
 ### Aggregate (6 sessions, 498 turns, 111 min timeline)
 
-| Metric | Baseline | Tuned |
+| Metric | Baseline (pre-tuning) | Current (0.60, shipped defaults) |
 |---|---:|---:|
-| DER (after majority mapping) | 3.18% | 3.22% |
+| DER (after majority mapping) | 3.18% | 3.25% |
 | Missed speech | 1.19% | 0.84% |
 | False alarm | ~0.00% | ~0.00% |
-| Speaker error | 1.98% | 2.38% |
+| Speaker error | 1.98% | 2.41% |
 | Speaker accuracy | 98.0% | 97.6% |
-| Avg. predicted speakers (GT 3.0) | 14.5 | 4.3 |
-| Avg. speaker-change boundary F1 | 40.3% | 51.0% |
-| Predicted turns / GT turn | 1.23 | 1.08 |
-| Uncertain interventions | 24.8% | 15.0% |
+| Avg. predicted speakers (GT 3.0) | 14.5 | 4.5 |
+| Avg. speaker-change boundary F1 | 40.3% | 51.4% |
+| Predicted turns / GT turn | 1.23 | 1.09 |
+| Uncertain interventions | 24.8% | 21.4% |
 | `U` interventions | 11.2% | 0.2% |
 
 ### Per session
 
-| Session | GT/Pred speakers | GT/Pred turns | DER base → tuned | Boundary F1 base → tuned | Uncertain base → tuned | `U` base → tuned |
+| Session | GT/Pred speakers | GT/Pred turns | DER base → current | Boundary F1 base → current | Uncertain base → current | `U` base → current |
 |---|---|---|---|---|---|---|
-| `bench_001` | 4 / 13 → 5 | 85 / 97 → 89 | 4.8% → 5.5% | 66.7% → 73.5% | 15% → 10% | 0% → 0% |
-| `bench_002` | 3 / 17 → 6 | 102 / 133 → 115 | 2.1% → 1.3% | 23.7% → 41.2% | 47% → 16% | 36% → 0% |
-| `bench_003` | 2 / 11 → 2 | 22 / 34 → 27 | 4.6% → 5.0% | 35.7% → 55.6% | 9% → 22% | 0% → 0% |
-| `bench_004` | 3 / 12 → 3 | 33 / 46 → 39 | 5.5% → 6.7% | 53.7% → 64.3% | 22% → 26% | 0% → 0% |
-| `bench_005` | 3 / 17 → 5 | 115 / 154 → 141 | 7.3% → 8.2% | 41.2% → 45.6% | 23% → 13% | 5% → 0% |
-| `bench_006` | 3 / 17 → 5 | 141 / 150 → 128 | 1.0% → 0.7% | 20.8% → 26.1% | 17% → 16% | 9% → 0.8% |
+| `bench_001` | 4 / 13 → 6 | 85 / 97 → 94 | 4.8% → 5.7% | 66.7% → 69.1% | 15% → 22.3% | 0% → 0% |
+| `bench_002` | 3 / 17 → 4 | 102 / 133 → 110 | 2.1% → 1.2% | 23.7% → 53.8% | 47% → 20.9% | 36% → 0% |
+| `bench_003` | 2 / 11 → 2 | 22 / 34 → 27 | 4.6% → 5.0% | 35.7% → 55.6% | 9% → 25.9% | 0% → 0% |
+| `bench_004` | 3 / 12 → 4 | 33 / 46 → 39 | 5.5% → 6.7% | 53.7% → 62.1% | 22% → 30.8% | 0% → 0% |
+| `bench_005` | 3 / 17 → 5 | 115 / 154 → 142 | 7.3% → 8.3% | 41.2% → 43.0% | 23% → 21.8% | 5% → 0% |
+| `bench_006` | 3 / 17 → 6 | 141 / 150 → 129 | 1.0% → 0.7% | 20.8% → 25.0% | 17% → 17.1% | 9% → 0.8% |
 
 ### Follow-up: pending-pool retention rules
 
-Re-measured with the shipped defaults (same six sessions, same runner and 250 ms collar)
-after the retention rules listed in item 3 of *Tuning process and observations*:
-mint-time folding of matching candidates, roster re-check before promotion, and
-progress-ranked eviction on a full pool.
+Re-measured at the restored `threshold_id=0.60` with the shipped defaults (same six
+sessions, same runner and 250 ms collar) after the retention rules listed in item 3 of
+*Tuning process and observations*: mint-time folding of matching candidates, roster
+re-check before promotion, and progress-ranked eviction on a full pool. The 0.55 column
+is the earlier retention-rules run, kept as history; the 0.60 column is the current run
+reproduced above.
 
-```sh
-python3 tools/diarization/evaluate.py \
-  --benchmark notes/tuning-benchmark/benchmark.json \
-  --runner target/release/examples/diarize_bench \
-  --outputs notes/tuning-outputs/post-retention \
-  --out notes/tuning-outputs/post-retention-metrics.json \
-  --collar-ms 250
-```
-
-| Metric | Tuned | + Retention rules |
+| Metric | 0.55 + retention rules (historical) | 0.60 + retention rules (current) |
 |---|---:|---:|
-| DER (after majority mapping) | 3.22% | 3.2% |
-| Missed speech | 0.84% | 0.8% |
+| DER (after majority mapping) | 3.2% | 3.25% |
+| Missed speech | 0.8% | 0.84% |
 | False alarm | ~0.00% | ~0.00% |
-| Speaker error | 2.38% | 2.4% |
+| Speaker error | 2.4% | 2.41% |
 | Speaker accuracy | 97.6% | 97.6% |
-| Avg. predicted speakers (GT 3.0) | 4.3 | 4.0 |
-| Avg. speaker-change boundary F1 | 51.0% | 53.0% |
-| Predicted turns / GT turn | 1.08 | 1.07 |
-| Uncertain interventions | 15.0% | 15% |
-| `U` interventions | 0.2% | 0% |
+| Avg. predicted speakers (GT 3.0) | 4.0 | 4.5 |
+| Avg. speaker-change boundary F1 | 53.0% | 51.4% |
+| Predicted turns / GT turn | 1.07 | 1.09 |
+| Uncertain interventions | 15% | 21.4% |
+| `U` interventions | 0% | 0.2% |
 
-| Session | Pred speakers (GT) tuned → +rules | Pred turns tuned → +rules | DER tuned → +rules | Boundary F1 tuned → +rules |
+| Session | Pred speakers (GT) 0.55 → 0.60 | Pred turns 0.55 → 0.60 | DER 0.55 → 0.60 | Boundary F1 0.55 → 0.60 |
 |---|---|---|---|---|
-| `bench_001` | 5 → 5 (4) | 89 → 89 | 5.5% → 5.5% | 73.5% → 73.5% |
-| `bench_002` | 6 → 4 (3) | 115 → 110 | 1.3% → 1.2% | 41.2% → 53.8% |
+| `bench_001` | 5 → 6 (4) | 89 → 94 | 5.5% → 5.7% | 73.5% → 69.1% |
+| `bench_002` | 4 → 4 (3) | 110 → 110 | 1.2% → 1.2% | 53.8% → 53.8% |
 | `bench_003` | 2 → 2 (2) | 27 → 27 | 5.0% → 5.0% | 55.6% → 55.6% |
-| `bench_004` | 3 → 3 (3) | 39 → 39 | 6.7% → 6.7% | 64.3% → 64.3% |
-| `bench_005` | 5 → 4 (3) | 141 → 141 | 8.2% → 8.3% | 45.6% → 45.6% |
-| `bench_006` | 5 → 6 (3) | 128 → 129 | 0.7% → 0.7% | 26.1% → 25.0% |
+| `bench_004` | 3 → 4 (3) | 39 → 39 | 6.7% → 6.7% | 64.3% → 62.1% |
+| `bench_005` | 4 → 5 (3) | 141 → 142 | 8.3% → 8.3% | 45.6% → 43.0% |
+| `bench_006` | 6 → 6 (3) | 129 → 129 | 0.7% → 0.7% | 25.0% → 25.0% |
 
-Net effect: two sessions lost a duplicate cluster (`bench_002`, `bench_005`), average
-predicted speakers fell 4.3 → 4.0 against 3.0 true, and boundary F1 gained 2.0 points at
-flat DER. `bench_006` is one cluster worse (5 → 6) and 1.1 points of boundary F1 lower;
-its DER is unchanged and it stays the session with the most spurious label changes around
-a dominant speaker, so it is the session to inspect if the retention rules are tuned
-further. Chunk 344 (`tests/live_diarization.rs`) still yields exactly `S1/S2/S3`.
+Net effect of restoring `threshold_id=0.60`: three sessions gain one predicted cluster
+(`bench_001`, `bench_004`, `bench_005`), aggregate predicted speakers rise 4.0 → 4.5
+against 3.0 true, boundary F1 drops 1.6 points, and uncertain interventions rise 15% →
+21.4%, while DER, speaker accuracy, and turn counts stay close. The cost is accepted to
+stop merging distinct voices on native recordings. `bench_006` remains the session with
+the most spurious label changes around a dominant speaker and is the one to inspect if
+the retention rules are tuned further. Chunk 344 (`tests/live_diarization.rs`) still
+yields exactly `S1/S2/S3`.
 
 ### Interpretation
 
 - The tuned policy largely solves the **cluster explosion**: average predicted speakers
-  dropped from 14.5 to 4.3 against 3.0 true, and `U`/uncertain fragmentation dropped
-  sharply, improving speaker-change boundary F1 by ~10.7 points with DER essentially
+  dropped from 14.5 to 4.5 against 3.0 true, and `U`/uncertain fragmentation dropped
+  sharply, improving speaker-change boundary F1 by ~11.1 points with DER essentially
   unchanged overall.
-- The cost is a small increase in speaker error (1.98% → 2.38%) because the first short
+- The cost is a small increase in speaker error (1.98% → 2.41%) because the first short
   turn(s) of a new speaker may be assigned to an existing speaker with `uncertain`
   before a stable new cluster is confirmed. This is an explicit tradeoff for live-only
   labels without retroactive renaming.
@@ -268,23 +308,27 @@ further. Chunk 344 (`tests/live_diarization.rs`) still yields exactly `S1/S2/S3`
    validate the tuned defaults there before further changes.
 2. Add native d-Notetaker recordings with manually verified turns (including system
    output/stereo and mic tracks) to check channel-transfer and overlap effects.
-3. Consider retroactive-friendly naming (turn IDs in filenames, speaker labels only in
-   `manifest.json`) so online cluster merging/renaming can be explored without
-   fragmenting cluster labels.
-4. Future speaker identification can map anonymous `S#` clusters to known STT-TTS
-   speakers using shared TitaNet prototypes, with calibration per track/channel and
-   manual confirmation.
+3. Consider per-turn identity overrides (keyed by intervention file/turn sequence) if
+   mixed cluster labels still need correcting before clustering purity improves further;
+   the current sidecar is label-keyed and one label carries one identity.
+4. Continue calibration per track/channel with manual confirmation: the 0.60 threshold and
+   0.10 runner-up margin were calibrated on STT-TTS matched clips and validated on the
+   migrated store, but native monitor/mic channels can still shift scores.
 
 ## Findings summary
 
-- `threshold_id=0.55`, `threshold_new=0.45`, pending-confirmation policy with
+- `threshold_id=0.60`, `threshold_new=0.45`, pending-confirmation policy with
   `single_island_mint_ms=3000`, `min_new_speaker_ms=1000`,
   `min_new_speaker_islands=2`, `short_assign_floor=0.05`, `max_prototypes=16`,
   `max_speakers=64` are the current tuned defaults.
 - The pending pool retains evidence deliberately: progress-ranked eviction, mint-time
   folding of matching candidates, and roster re-checking before promotion. All three are
-  pinned by `diarization` unit tests, and the benchmark re-run above shows their effect
-  (4.3 → 4.0 predicted clusters, +2.0 boundary F1, flat DER, one session one cluster
-  worse).
+  pinned by `diarization` unit tests; the historical 0.55 re-run showed their effect
+  (4.3 → 4.0 predicted clusters, +2.0 boundary F1, flat DER), while restoring
+  `threshold_id=0.60` trades some of that back (4.0 → 4.5 clusters, 53.0% → 51.4%
+  boundary F1, uncertain 15% → 21.4%) to keep distinct voices separate.
+- Identity uses a rolling cluster centroid with `MATCH_THRESHOLD=0.60` and
+  `MATCH_MARGIN=0.10`; identity is mutable in `notes/<session>/speakers.json` and no longer
+  embedded in new transcript lines.
 - Raw chunks and the mandatory safety backup path are unaffected by tuning.
 - Chunk 344 remains a clean 3-speaker (`S1/S2/S3`) regression check.

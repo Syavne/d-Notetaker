@@ -3,6 +3,7 @@ pub mod native_log;
 pub mod pulse;
 pub mod recorder;
 pub mod session;
+pub mod speaker_map;
 pub mod speakers;
 pub mod transcribe;
 pub mod transcript;

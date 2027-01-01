@@ -1,7 +1,7 @@
 //! Ignored real-store measurement gate: the migrated STT-TTS speaker store must load in
 //! this crate with the TitaNet embedding dimension, label each profile's own cluster
 //! correctly, keep unrelated audio unmatched, and report the actual match/non-match
-//! margins that justify `speakers::MATCH_THRESHOLD`.
+//! margins under the production centroid + runner-up margin policy.
 //!
 //! Run with: `cargo test --test live_speakers -- --ignored`
 //! Requires `models/nemo_en_titanet_small.onnx` and the copied store (`speakers/`, or
@@ -9,8 +9,8 @@
 
 use std::path::Path;
 
-use d_notetaker::diarization::{MAX_IDENTITY_PROTOTYPES, SherpaSpeakerEmbedder, SpeakerEmbedder};
-use d_notetaker::speakers::{MATCH_THRESHOLD, SpeakerStore, store_dir_from_env};
+use d_notetaker::diarization::{SherpaSpeakerEmbedder, SpeakerEmbedder};
+use d_notetaker::speakers::{MATCH_MARGIN, MATCH_THRESHOLD, SpeakerStore, store_dir_from_env};
 
 fn tone_16k(seconds: f32, hz: f32) -> Vec<f32> {
   let count = (16_000.0 * seconds) as usize;
@@ -36,7 +36,7 @@ fn noise_16k(seconds: f32) -> Vec<f32> {
     .collect()
 }
 
-/// Mean of up to two stored prototypes: what a local cluster centroid looks like.
+/// Mean of up to two stored prototypes: a small local cluster centroid.
 fn centroid(prototypes: &[Vec<f32>]) -> Vec<f32> {
   let take = prototypes.len().min(2);
   let dim = prototypes[0].len();
@@ -88,10 +88,11 @@ fn migrated_speaker_store_matches_clusters_and_reports_margins() {
     );
   }
 
-  // Self-match: every profile's centroid must rank its own profile first, and the
-  // weakest self score plus the strongest cross score bound the usable threshold.
+  // Self-match: every profile's centroid must rank its own profile first and pass the
+  // production threshold + runner-up margin policy.
   let mut worst_self = f32::MAX;
   let mut best_cross = 0.0f32;
+  let mut worst_margin = f32::MAX;
   let mut named_matched = 0usize;
   let mut unnamed_matched = 0usize;
   for profile in &store.profiles {
@@ -102,13 +103,16 @@ fn migrated_speaker_store_matches_clusters_and_reports_margins() {
       "{} must rank first for its own centroid (best was {} at {:.4})",
       profile.id, scores[0].0.id, scores[0].1
     );
-    worst_self = worst_self.min(scores[0].1);
+    let own = scores[0].1;
+    let second_score = scores.get(1).map_or(0.0, |(_, score)| *score);
+    worst_self = worst_self.min(own);
+    worst_margin = worst_margin.min(own - second_score);
     if scores.len() > 1 {
-      best_cross = best_cross.max(scores[1].1);
+      best_cross = best_cross.max(second_score);
     }
     let matched = store.best_match(&[query]).unwrap_or_else(|| {
       panic!(
-        "{} centroid must match at threshold {MATCH_THRESHOLD}",
+        "{} centroid must match at threshold {MATCH_THRESHOLD} with margin {MATCH_MARGIN}",
         profile.id
       )
     });
@@ -132,7 +136,7 @@ fn migrated_speaker_store_matches_clusters_and_reports_margins() {
     }
   }
   println!(
-    "self_match_worst={worst_self:.4} best_non_match={best_cross:.4} threshold={MATCH_THRESHOLD} named_matched={named_matched} unnamed_matched={unnamed_matched}"
+    "self_match_worst={worst_self:.4} best_cross_second={best_cross:.4} worst_margin={worst_margin:.4} threshold={MATCH_THRESHOLD} margin={MATCH_MARGIN} named_matched={named_matched} unnamed_matched={unnamed_matched}"
   );
   assert!(
     named_matched > 0,
@@ -143,56 +147,16 @@ fn migrated_speaker_store_matches_clusters_and_reports_margins() {
     "every true match must clear the threshold: worst_self {worst_self:.4} < {MATCH_THRESHOLD}"
   );
   assert!(
+    worst_margin >= MATCH_MARGIN,
+    "every true match must clear the runner-up margin: worst_margin {worst_margin:.4} < {MATCH_MARGIN}"
+  );
+  assert!(
     best_cross < worst_self,
     "true matches must separate from non-matches: best_cross {best_cross:.4} >= worst_self {worst_self:.4}"
   );
-  // The shipped threshold must stay inside the measured band with margin on both
-  // sides, otherwise this store (or a future threshold edit) silently mislabels people.
-  assert!(
-    best_cross + 0.05 <= MATCH_THRESHOLD && MATCH_THRESHOLD + 0.05 <= worst_self,
-    "threshold {MATCH_THRESHOLD:.4} must sit at least 0.05 inside the measured band \
-     {best_cross:.4}..{worst_self:.4}"
-  );
-  println!("measured_margin={:.4}..{:.4}", best_cross, worst_self);
-
-  // Production-shaped band: `matched_identity` queries with the last
-  // `MAX_IDENTITY_PROTOTYPES` cluster prototypes and takes the max over every query x
-  // stored pair, so the shipped threshold has to hold under that protocol too, not only
-  // for a centroid query. Windows of stored prototypes stand in for cluster prototypes.
-  let mut worst_self_production = f32::MAX;
-  let mut best_cross_production = 0.0f32;
-  let mut windows = 0usize;
-  for profile in &store.profiles {
-    for window in profile.prototypes.chunks(MAX_IDENTITY_PROTOTYPES.max(1)) {
-      windows += 1;
-      let scores = store.scores(window);
-      let own = scores
-        .iter()
-        .find(|(candidate, _)| candidate.id == profile.id)
-        .map(|(_, score)| *score)
-        .expect("the profile scores against itself");
-      let best_other = scores
-        .iter()
-        .filter(|(candidate, _)| candidate.id != profile.id)
-        .map(|(_, score)| *score)
-        .fold(0.0f32, f32::max);
-      worst_self_production = worst_self_production.min(own);
-      best_cross_production = best_cross_production.max(best_other);
-    }
-  }
   println!(
-    "production_band windows={windows} worst_self={worst_self_production:.4} best_non_match={best_cross_production:.4} threshold={MATCH_THRESHOLD}"
-  );
-  assert!(
-    best_cross_production < worst_self_production,
-    "max-over-prototypes matching must still separate: best_non_match \
-     {best_cross_production:.4} >= worst_self {worst_self_production:.4}"
-  );
-  assert!(
-    best_cross_production + 0.05 <= MATCH_THRESHOLD
-      && MATCH_THRESHOLD + 0.05 <= worst_self_production,
-    "threshold {MATCH_THRESHOLD:.4} must sit at least 0.05 inside the production-shaped \
-     band {best_cross_production:.4}..{worst_self_production:.4}"
+    "measured_band={:.4}..{:.4} worst_margin={:.4}",
+    best_cross, worst_self, worst_margin
   );
 
   // Negative controls: synthetic non-speech must never claim an enrolled identity.

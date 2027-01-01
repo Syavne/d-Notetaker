@@ -24,6 +24,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::diarization::{FinalizedTurn, SplitReason, TurnSink};
+use crate::speaker_map::{AutoIdentity, session_speakers_path, update_auto_mapping};
 use crate::transcribe::{
   ModelOverrides, PARAKEET_ULTRA, ParakeetTranscriber, Transcriber, hf_cache_roots, read_wav,
   resolve_model_with_roots, to_16k_mono_f32,
@@ -71,7 +72,8 @@ pub struct TranscriptEntry {
   pub file: String,
   /// Track-local diarizer label: `S1..Sn` or `U`.
   pub speaker: String,
-  /// Enrolled store profile id when a name was confidently matched.
+  /// Legacy embedded identity fields, read only from transcripts written before the
+  /// mutable session `speakers.json` sidecar. New lines leave them `None` and omit them.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub speaker_id: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,14 +114,14 @@ pub struct TranscriptEntry {
 }
 
 impl TranscriptEntry {
-  /// Label shown to the user, matching `SpeakerMatch::label()`: enrolled name, then the
-  /// enrolled profile id (STT-TTS has unnamed confirmed profiles), then the local label.
+  /// Legacy embedded identity fallback: enrolled name, then profile id, then the local
+  /// label. New sessions resolve names from the mutable session speaker map instead.
   pub fn display_name(&self) -> &str {
-    self
-      .speaker_name
-      .as_deref()
-      .or(self.speaker_id.as_deref())
-      .unwrap_or(&self.speaker)
+    crate::speaker_map::legacy_label(
+      &self.speaker,
+      self.speaker_id.as_deref(),
+      self.speaker_name.as_deref(),
+    )
   }
 }
 
@@ -547,6 +549,7 @@ impl TranscriptWorker {
     F: FnOnce() -> Result<Box<dyn Transcriber>> + Send + 'static,
   {
     let path = transcript_path(session_dir);
+    let speakers_path = session_speakers_path(session_dir);
     let (queue, receiver) = TranscriptQueue::new(
       shared.clone(),
       TRANSCRIPT_QUEUE_MESSAGES,
@@ -558,6 +561,7 @@ impl TranscriptWorker {
     let closed_for_thread = queue.closed.clone();
     let shared_for_panic = shared.clone();
     let path_for_thread = path.clone();
+    let speakers_path_for_thread = speakers_path;
     let handle = thread::Builder::new()
       .name("transcript".to_string())
       .spawn(move || {
@@ -570,6 +574,7 @@ impl TranscriptWorker {
             closed_for_thread,
             shared_for_run,
             path_for_thread,
+            speakers_path_for_thread,
             track_ids,
             shutdown_budget,
             factory,
@@ -673,6 +678,7 @@ fn run_worker<F>(
   closed: Arc<AtomicBool>,
   shared: Arc<TranscriptShared>,
   path: PathBuf,
+  speakers_path: PathBuf,
   track_ids: Vec<String>,
   shutdown_budget: Duration,
   factory: F,
@@ -713,7 +719,14 @@ where
     let Some(turn) = received else { break };
     release_bytes(&queued_bytes, turn.data_bytes);
     match transcriber.as_mut() {
-      Some(model) => process_turn(model.as_mut(), &mut writer, &turn, &track_ids, &shared),
+      Some(model) => process_turn(
+        model.as_mut(),
+        &mut writer,
+        &turn,
+        &track_ids,
+        &speakers_path,
+        &shared,
+      ),
       None => {
         shared.count_dropped("transcription was disabled before the turn could be recognized")
       }
@@ -740,6 +753,7 @@ fn process_turn(
   writer: &mut TranscriptWriter,
   turn: &FinalizedTurn,
   track_ids: &[String],
+  speakers_path: &Path,
   shared: &TranscriptShared,
 ) {
   let Some(path) = turn.path.as_ref() else {
@@ -772,16 +786,28 @@ fn process_turn(
     // Nothing recognizable (silence, noise): not a failure, and no line is written.
     return;
   }
+  let track_id = track_ids
+    .get(turn.track_index)
+    .cloned()
+    .unwrap_or_else(|| format!("track-{}", turn.track_index));
+  if let Some(speaker_id) = turn.matched_id.as_deref() {
+    let identity = AutoIdentity {
+      speaker_id,
+      speaker_name: turn.matched_name.as_deref(),
+      speaker_score: turn.matched_score,
+    };
+    if let Err(error) = update_auto_mapping(speakers_path, &track_id, &turn.speaker, identity) {
+      shared.set_problem(format!("session speaker map update failed: {error:#}"));
+    }
+  }
   let entry = TranscriptEntry {
-    track_id: track_ids
-      .get(turn.track_index)
-      .cloned()
-      .unwrap_or_else(|| format!("track-{}", turn.track_index)),
+    track_id,
     file: turn.file.clone(),
     speaker: turn.speaker.clone(),
-    speaker_id: turn.matched_id.clone(),
-    speaker_name: turn.matched_name.clone(),
-    speaker_score: turn.matched_score,
+    // Identity is mutable and lives in the session speakers.json sidecar.
+    speaker_id: None,
+    speaker_name: None,
+    speaker_score: None,
     start_ms: turn.start_ms,
     duration_ms: turn.duration_ms,
     lang: recognized.language,
@@ -1154,14 +1180,99 @@ mod tests {
     assert_eq!(entry.speaker, "S1");
     assert_eq!(entry.text, "hello world");
     assert_eq!(entry.lang.as_deref(), Some("en"));
-    assert_eq!(entry.speaker_id.as_deref(), Some("spk_0001"));
-    assert_eq!(entry.speaker_name.as_deref(), Some("Ada Q"));
+    assert_eq!(
+      entry.speaker_id, None,
+      "new lines defer identity to the sidecar"
+    );
+    assert_eq!(entry.speaker_name, None);
     assert_eq!(entry.duration_ms, 100);
-    assert_eq!(entry.display_name(), "Ada Q");
+    let map = crate::speaker_map::SessionSpeakers::load_for_session(&dir).expect("sidecar");
+    assert_eq!(
+      map.resolve(&entry.track_id, &entry.speaker, None, None),
+      "Ada Q"
+    );
     assert_eq!(shared.written(), 1);
     assert_eq!(shared.dropped(), 0);
     assert!(shared.available());
     assert_eq!(shared.snapshot().len(), 1);
+  }
+
+  #[test]
+  fn new_transcript_lines_defer_identity_to_session_speakers() {
+    let dir = temp_dir("sidecar-identity");
+    let shared = Arc::new(TranscriptShared::new());
+    let worker = fake_worker(&dir, shared.clone(), &["hello sidecar"]);
+    let turn = intervention_turn(&dir, "turn.wav", 16_000, 1_600);
+    let queue = worker.queue().expect("queue");
+    queue.publish(&turn);
+    drop(queue);
+    let summary = worker.shutdown();
+    assert_eq!(summary.written, 1, "{summary:?}");
+    assert_eq!(summary.dropped, 0);
+
+    let raw = fs::read_to_string(transcript_path(&dir)).expect("raw transcript");
+    assert!(
+      !raw.contains("speaker_id"),
+      "new line must not embed id: {raw}"
+    );
+    assert!(
+      !raw.contains("speaker_name") && !raw.contains("speaker_score"),
+      "new line must not embed name/score: {raw}"
+    );
+    let entries = read_transcript(&transcript_path(&dir)).expect("read transcript");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].speaker, "S1");
+    assert_eq!(entries[0].speaker_id, None);
+
+    let map_path = crate::speaker_map::session_speakers_path(&dir);
+    let map = crate::speaker_map::SessionSpeakers::load(&map_path).expect("sidecar");
+    let entry = map.entry("01-mic", "S1").expect("auto mapping");
+    assert_eq!(entry.speaker_id.as_deref(), Some("spk_0001"));
+    assert_eq!(entry.speaker_name.as_deref(), Some("Ada Q"));
+    assert_eq!(entry.speaker_score, Some(0.91));
+    assert_eq!(entry.source, crate::speaker_map::SpeakerSource::Auto);
+    assert_eq!(map.resolve("01-mic", "S1", None, None), "Ada Q");
+
+    // Legacy line: embedded fields still read and resolve when the sidecar has no entry.
+    let legacy = concat!(
+      "{\"track_id\":\"01-mic\",",
+      "\"file\":\"01-mic/interventions/000001_S1_000000000ms.wav\",",
+      "\"speaker\":\"S2\",\"speaker_id\":\"spk_0002\",\"speaker_name\":\"Octavio\",",
+      "\"speaker_score\":0.91,\"start_ms\":0,\"duration_ms\":1000,",
+      "\"text\":\"legacy line\"}\n"
+    );
+    let legacy_entry = serde_json::from_str::<TranscriptEntry>(legacy.trim()).expect("legacy");
+    assert_eq!(legacy_entry.speaker_name.as_deref(), Some("Octavio"));
+    assert_eq!(
+      map.resolve(
+        &legacy_entry.track_id,
+        &legacy_entry.speaker,
+        legacy_entry.speaker_id.as_deref(),
+        legacy_entry.speaker_name.as_deref()
+      ),
+      "Octavio"
+    );
+
+    // Sidecar wins over legacy embedded identity once a label is mapped.
+    let mut edited = map.clone();
+    edited
+      .tracks
+      .entry("01-mic".to_string())
+      .or_default()
+      .insert(
+        "S2".to_string(),
+        crate::speaker_map::SpeakerLabelEntry {
+          speaker_id: Some("spk_0001".to_string()),
+          speaker_name: Some("Efren".to_string()),
+          speaker_score: None,
+          source: crate::speaker_map::SpeakerSource::Manual,
+        },
+      );
+    assert_eq!(
+      edited.resolve("01-mic", "S2", Some("spk_0002"), Some("Octavio")),
+      "Efren"
+    );
+    fs::remove_dir_all(dir).unwrap();
   }
 
   #[test]
@@ -1318,6 +1429,8 @@ mod tests {
     assert_eq!(entry.display_name(), "spk_0007", "unnamed enrolled profile");
     entry.speaker_name = Some("Ada Q".to_string());
     assert_eq!(entry.display_name(), "Ada Q");
+    entry.speaker_name = Some("   ".to_string());
+    assert_eq!(entry.display_name(), "spk_0007", "blank names fall back");
   }
 
   #[test]
