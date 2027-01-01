@@ -2,6 +2,7 @@
 //! native PCM to 16 kHz mono conversion, and the parakeet-ultra transcriber behind a
 //! testable seam. Transcription is always best effort: raw capture never waits on it.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -10,8 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use transcribe_cpp::{
-  Backend, LangIdOptions, LangIdSession, LangIdSessionOptions, Model, ModelOptions, RunOptions,
-  Session, SessionOptions,
+  Backend, LangIdOptions, LangIdResult, LangIdSession, LangIdSessionOptions, Model, ModelOptions,
+  RunOptions, Session, SessionOptions,
 };
 
 use crate::pulse::{SampleFormat, SampleSpec};
@@ -34,6 +35,15 @@ pub const LANGID_MODEL_ENV: &str = "DNOTETAKER_LANGID_MODEL";
 /// diarizer's 10 s island cap, so a bad `data` length can never turn into an
 /// unbounded conversion.
 pub const MAX_ASR_INPUT_MS: u64 = 20 * 60 * 1_000;
+
+/// Languages this deployment is meant to serve. Restricting the language-ID *decision*
+/// to this set was measured on the real intervention corpus and changed nothing that
+/// reaches the transcript (a turn the open set already called `en`/`es` never changes its
+/// label, and the turns it would re-label are ones with no recognizable text), so the
+/// reported label stays the model's honest open-set top-1 and this set only defines the
+/// in-scope probability mass recorded beside it: a mass near 0.0 means the turn probably
+/// belongs to neither language, near 1.0 that it clearly does.
+pub const IN_SCOPE_LANGUAGES: &[&str] = &["en", "es"];
 
 /// One pinned GGUF asset: where it may be found and what it must be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -480,6 +490,9 @@ pub struct Transcribed {
   pub text: String,
   pub language: Option<String>,
   pub language_probability: Option<f32>,
+  /// Open-set probability mass [`IN_SCOPE_LANGUAGES`] holds, recorded beside the honest
+  /// label instead of replacing it. `None` when no language ID ran.
+  pub in_scope_probability: Option<f32>,
 }
 
 /// Seam that lets recorder/TUI tests run without the 740 MB model.
@@ -494,12 +507,49 @@ pub fn transcribe_file(transcriber: &mut dyn Transcriber, path: &Path) -> Result
   transcriber.transcribe(&samples)
 }
 
+/// Sums the open-set probability mass one language-ID result puts on
+/// [`IN_SCOPE_LANGUAGES`]. Taken from an unrestricted run, so the scoping signal costs no
+/// extra inference and never renormalizes (and so never inflates) the reported label.
+pub fn in_scope_mass(result: &LangIdResult) -> f32 {
+  result
+    .candidates
+    .iter()
+    .filter(|candidate| IN_SCOPE_LANGUAGES.contains(&candidate.code.as_str()))
+    .map(|candidate| candidate.p)
+    .sum()
+}
+
+/// Centers `samples` inside silence until it is at least `min_len` samples long.
+/// VoxLingua107 refuses clips under its `min_audio_ms` (`InputTooShort`) while a diarizer
+/// island may be as short as the 300 ms minimum turn, so such turns would otherwise lose
+/// their language. Only the language-ID copy is padded: saved audio, raw chunks and ASR
+/// input stay untouched, and a clip already long enough is borrowed.
+pub fn pad_centered(samples: &[f32], min_len: usize) -> Cow<'_, [f32]> {
+  if samples.len() >= min_len {
+    return Cow::Borrowed(samples);
+  }
+  let lead = (min_len - samples.len()) / 2;
+  let mut padded = Vec::with_capacity(min_len);
+  padded.resize(lead, 0.0);
+  padded.extend_from_slice(samples);
+  padded.resize(min_len, 0.0);
+  Cow::Owned(padded)
+}
+
+/// Samples in a millisecond window at the ASR sample rate, clamped at zero for a
+/// negative window. Shared by the language-ID floor pad and the link gate.
+pub fn ms_to_samples(ms: i32) -> usize {
+  ms.max(0) as usize * ASR_SAMPLE_RATE as usize / 1000
+}
+
 /// parakeet-ultra through the pinned `transcribe-cpp` runtime, CPU only. The
 /// `Session` keeps its native model alive, so no separate `Model` field is held.
 #[derive(Debug)]
 pub struct ParakeetTranscriber {
   session: Session,
   langid: Option<LangIdSession>,
+  /// Shortest clip the language-ID model accepts, in samples (`LangIdInfo::min_audio_ms`).
+  langid_min_samples: usize,
 }
 
 impl ParakeetTranscriber {
@@ -531,13 +581,23 @@ impl ParakeetTranscriber {
     let langid = langid_path.and_then(|path| {
       Model::load_with(path, &options)
         .and_then(|langid_model| {
-          langid_model.langid_session_with(&LangIdSessionOptions {
+          let info = langid_model.langid_info()?;
+          let session = langid_model.langid_session_with(&LangIdSessionOptions {
             n_threads: LANGID_N_THREADS,
-          })
+          })?;
+          Ok((session, ms_to_samples(info.min_audio_ms)))
         })
         .ok()
     });
-    Ok(Self { session, langid })
+    let (langid, langid_min_samples) = match langid {
+      Some((session, min_samples)) => (Some(session), min_samples),
+      None => (None, 0),
+    };
+    Ok(Self {
+      session,
+      langid,
+      langid_min_samples,
+    })
   }
 
   /// Resolve + verify + load. Any missing or mismatched pinned asset is an error the
@@ -566,20 +626,28 @@ impl Transcriber for ParakeetTranscriber {
       .run(samples_16k_mono_f32, &RunOptions::default())
       .context("parakeet transcription failed")?;
     let text = transcript.text.trim().to_string();
-    let (language, probability) = match self.langid.as_mut() {
-      Some(langid) => match langid.run(samples_16k_mono_f32, &LangIdOptions::default()) {
-        Ok(result) => match result.candidates.first() {
-          Some(candidate) => (Some(candidate.code.clone()), Some(candidate.p)),
-          None => (transcript.language.clone(), None),
-        },
-        Err(_) => (transcript.language.clone(), None),
-      },
-      None => (transcript.language.clone(), None),
+    let (language, probability, in_scope_probability) = match self.langid.as_mut() {
+      Some(langid) => {
+        let window = pad_centered(samples_16k_mono_f32, self.langid_min_samples);
+        match langid.run(&window, &LangIdOptions::default()) {
+          Ok(result) => match result.candidates.first() {
+            Some(candidate) => (
+              Some(candidate.code.clone()),
+              Some(candidate.p),
+              Some(in_scope_mass(&result)),
+            ),
+            None => (transcript.language.clone(), None, None),
+          },
+          Err(_) => (transcript.language.clone(), None, None),
+        }
+      }
+      None => (transcript.language.clone(), None, None),
     };
     Ok(Transcribed {
       text,
       language,
       language_probability: probability,
+      in_scope_probability,
     })
   }
 }
@@ -589,6 +657,7 @@ mod tests {
   use super::*;
   use crate::wav::WavChunkWriter;
   use std::path::PathBuf;
+  use transcribe_cpp::LangIdCandidate;
 
   fn temp_dir(tag: &str) -> PathBuf {
     let unique = SystemTime::now()
@@ -619,6 +688,7 @@ mod tests {
         text: "fake text".to_string(),
         language: Some("en".to_string()),
         language_probability: Some(0.5),
+        in_scope_probability: Some(0.6),
       })
     }
   }
@@ -637,6 +707,58 @@ mod tests {
       }
     }
     (spec, pcm)
+  }
+
+  fn candidate(code: &str, p: f32) -> LangIdCandidate {
+    let mut candidate = LangIdCandidate::default();
+    candidate.code = code.to_string();
+    candidate.p = p;
+    candidate
+  }
+
+  #[test]
+  fn in_scope_mass_sums_only_the_in_scope_labels() {
+    let mut result = LangIdResult::default();
+    result.candidates = [
+      candidate("hr", 0.4),
+      candidate("en", 0.25),
+      candidate("es", 0.2),
+      candidate("pt", 0.15),
+    ]
+    .to_vec();
+    assert!(
+      (in_scope_mass(&result) - 0.45).abs() < 1e-6,
+      "in-scope mass must be the en+es probability mass only"
+    );
+    assert_eq!(in_scope_mass(&LangIdResult::default()), 0.0);
+  }
+
+  #[test]
+  fn language_id_input_is_padded_to_the_model_floor_and_long_clips_are_borrowed() {
+    assert_eq!(ms_to_samples(500), 8_000);
+    let samples = vec![1.0f32; 320];
+    let padded = pad_centered(&samples, 8_000);
+    assert_eq!(padded.len(), 8_000, "padding must reach the floor exactly");
+    assert!(
+      padded[..3_840].iter().all(|value| *value == 0.0),
+      "lead padding must be silence"
+    );
+    assert!(
+      padded[3_840..4_160].iter().all(|value| *value == 1.0),
+      "the clip must survive the padding unchanged and centered"
+    );
+    assert!(
+      padded[4_160..].iter().all(|value| *value == 0.0),
+      "trailing padding must be silence"
+    );
+    assert!(
+      matches!(pad_centered(&samples, 320), Cow::Borrowed(_)),
+      "a clip already at the floor must not be copied"
+    );
+    assert!(
+      matches!(pad_centered(&samples, 0), Cow::Borrowed(_)),
+      "no floor means no copy"
+    );
   }
 
   #[test]

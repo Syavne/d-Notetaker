@@ -72,6 +72,12 @@ pub struct TranscriptEntry {
   pub lang: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub lang_prob: Option<f32>,
+  /// Open-set probability mass on `en`+`es` (see `transcribe::IN_SCOPE_LANGUAGES`): how
+  /// much of the language-ID model's confidence belongs to the languages this deployment
+  /// serves. `lang`/`lang_prob` stay the model's honest open-set label either way, and the
+  /// field is absent when language ID did not run.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub in_scope_prob: Option<f32>,
   pub text: String,
 }
 
@@ -750,6 +756,7 @@ fn process_turn(
     duration_ms: turn.duration_ms,
     lang: recognized.language,
     lang_prob: recognized.language_probability,
+    in_scope_prob: recognized.in_scope_probability,
     text: text.to_string(),
   };
   match writer.append(&entry) {
@@ -833,6 +840,7 @@ mod tests {
       duration_ms: 1_000,
       lang: Some("en".to_string()),
       lang_prob: Some(0.9),
+      in_scope_prob: Some(0.95),
       text: text.to_string(),
     }
   }
@@ -896,6 +904,7 @@ mod tests {
         text: next,
         language: Some("en".to_string()),
         language_probability: Some(0.75),
+        in_scope_probability: Some(0.9),
       })
     }
   }
@@ -930,6 +939,33 @@ mod tests {
     assert!(lines[0].starts_with('{') && lines[0].ends_with('}'));
     assert_eq!(writer.written(), 2);
     assert_eq!(read_transcript(&path).expect("read").len(), 2);
+  }
+
+  #[test]
+  fn in_scope_probability_is_recorded_and_omitted_when_language_id_did_not_run() {
+    let dir = temp_dir("scope-prob");
+    let path = transcript_path(&dir);
+    let mut writer = TranscriptWriter::new(&path);
+    let mut scoped = entry("01-mic", 0, "hola");
+    scoped.in_scope_prob = Some(0.93);
+    let mut unknown = entry("02-out", 1_000, "hello");
+    unknown.in_scope_prob = None;
+    writer.append(&scoped).expect("append scoped");
+    writer.append(&unknown).expect("append unknown");
+    writer.sync_to_disk().expect("sync");
+    let text = fs::read_to_string(&path).expect("read back");
+    assert!(
+      text.contains("\"in_scope_prob\":0.93"),
+      "in-scope mass must persist in the line: {text}"
+    );
+    assert_eq!(
+      text.matches("in_scope_prob").count(),
+      1,
+      "an unknown scope must stay omitted instead of becoming a fake 0.0"
+    );
+    let entries = read_transcript(&path).expect("read");
+    assert_eq!(entries[0].in_scope_prob, Some(0.93));
+    assert_eq!(entries[1].in_scope_prob, None);
   }
 
   #[test]
@@ -1154,6 +1190,7 @@ mod tests {
         text: "line".to_string(),
         language: Some("en".to_string()),
         language_probability: None,
+        in_scope_probability: None,
       })
     }
   }
@@ -1207,6 +1244,7 @@ mod tests {
         text: format!("samples {}", samples.len()),
         language: Some("en".to_string()),
         language_probability: None,
+        in_scope_probability: None,
       })
     }
   }

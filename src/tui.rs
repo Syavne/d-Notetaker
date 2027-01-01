@@ -1506,6 +1506,7 @@ mod tests {
       duration_ms: 1_000,
       lang: Some("en".to_string()),
       lang_prob: Some(0.9),
+      in_scope_prob: Some(0.95),
       text: text.to_string(),
     }
   }

@@ -31,9 +31,11 @@ cargo run --release
 must coexist in one binary: a caret range on any of them lets `cargo update` move native
 code underneath the combined link. `examples/asr_link_probe.rs` is that gate — it runs
 with defaults (pinned models + EN fixture) and asserts VAD output, non-empty text that
-recognizes the EN fixture (`contains("meeting")`), `en` language ID, and TitaNet drift
-`< 1e-3` across the ASR model load; exact fixture text and language belong to the ignored
-`live_transcribe` gate. It must keep building and running. CMake and a C++ compiler are
+recognizes the EN fixture (`contains("meeting")`), `en` language ID with `en`+`es`
+in-scope mass above 0.5, a sub-floor clip rejected unpadded and accepted through
+`pad_centered`, and TitaNet drift `< 1e-3` across the ASR model load (an `es-*` override
+is also checked for `es` and in-scope mass); exact fixture text and language belong to
+the ignored `live_transcribe` gate. It must keep building and running. CMake and a C++ compiler are
 build requirements (`transcribe-cpp` builds its vendored ggml with CMake, or links a prebuilt
 install prefix via `TRANSCRIBE_DIR`; `webrtc-vad` goes through `cc`).
 
@@ -57,7 +59,7 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
 | `src/session.rs` | Timestamped session directory allocation, track ids/slugs, manifest schema v3 (`SessionManifest`/`TrackManifest`/`ChunkManifest`/`InterventionManifest`/VAD config), atomic manifest writes |
 | `src/wav.rs` | Native-format WAV writer, header patch on flush, `sync_data` every 2 s, 300 s / 256 MiB chunk constants |
 | `src/vad.rs` | `WebrtcVad` detector (native PCM → in-memory mono 16 kHz copy), `SpeechDetector` seam, `GateFrame { index, data, is_speech }`, RMS/dBFS per format, and `VadGate` state machine (pre-roll ring, candidate buffering, min utterance, RMS floor, trailing trim, flush) |
-| `src/transcribe.rs` | Pinned `GgufSpec`s, env/`models/`/HF-cache model resolution, size-always + cached-sha256 verification (stamp under `$XDG_CACHE_HOME/d-notetaker/model-checks`, keyed by path+size+mtime+a head/tail content fingerprint), WAV decode, in-memory 16 kHz mono `f32` conversion (20 min cap), language-ID session, `Transcriber` seam + `ParakeetTranscriber` (`n_threads` = 4 for ASR, 2 for language ID) |
+| `src/transcribe.rs` | Pinned `GgufSpec`s, env/`models/`/HF-cache model resolution, size-always + cached-sha256 verification (stamp under `$XDG_CACHE_HOME/d-notetaker/model-checks`, keyed by path+size+mtime+a head/tail content fingerprint), WAV decode, in-memory 16 kHz mono `f32` conversion (20 min cap), language-ID session, `Transcriber` seam + `ParakeetTranscriber` (`n_threads` = 4 for ASR, 2 for language ID), `IN_SCOPE_LANGUAGES` mass and `pad_centered` language-ID floor pad |
 | `src/speakers.rs` | Read-only STT-TTS store loader (`speakers.json` + `prototypes.npz`: NPY v1/v2 headers, UTF-32 `<U8` ids, version/dim/`confirmed`/declared-count/finite guards, sha256 of both files) and max-cosine matcher (`MATCH_THRESHOLD = 0.75`, non-finite never matches); `store_dir_from_env` (`DNOTETAKER_SPEAKER_STORE`, default `./speakers`) |
 | `src/transcript.rs` | `TranscriptEntry`, append+flush-per-line `transcript.jsonl` writer (`sync_all` on stop), truncated-tail-tolerant reader, byte-bounded queue + supervised `transcript` worker, bounded live snapshot |
 | `src/native_log.rs` | Process-global `transcribe-cpp`/ggml log sink (`transcribe_log_set`) plus fd 2 pipe capture (`capture_stderr`): testable `Bus`, bounded pre-session preview, per-session `native.log`, 4 MiB byte cap |
@@ -65,7 +67,7 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
 | `src/recorder.rs` | `Recorder::start_with_options`/`stop`, one `parec` child + supervised raw worker per source, bounded diarizer channel + supervised diarizer thread, raw-first writes, checked frame allocation, VAD wiring, native log/stderr capture lifecycle, chunk rotation, track status atomics |
 | `src/tui.rs` | Picker/recording screens, live-split checkbox under sources, transcript pane, `Mode::Review` review screen, key handling, virtual-sink lifecycle, signal-hook shutdown flag, fake-Pulse state tests |
 | `tests/live_pulse.rs` | Ignored end-to-end Pulse test: virtual sink ensure/teardown, noise/tone playback into isolated sink, WebRTC VAD capture, raw chunk + finalized intervention checks, second session asserting a non-empty `transcript.jsonl` line |
-| `tests/live_transcribe.rs` | Ignored pinned-GGUF ASR check against `tests/fixtures/asr/` (exact EN/ES text and language) |
+| `tests/live_transcribe.rs` | Ignored pinned-GGUF ASR check against `tests/fixtures/asr/` (exact EN/ES text and language, in-scope mass, sub-floor padding through `ParakeetTranscriber`) |
 | `tests/live_speakers.rs` | Ignored real-store matcher check reporting self/cross score bands and unmatched controls |
 | `tests/live_native_log.rs` | Ignored gate: pinned parakeet/ecapa load and decode diagnostics plus direct fd 2 capture land in `native.log` |
 | `tests/native_log_stderr.rs` | Offline regression: direct fd 2 writes land in `native.log` and original stderr is restored |
@@ -119,7 +121,7 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   `<NN>-<slug>/interventions/<seq:06>_<speaker>_<start_ms:09>ms.wav`, and the session-level
   `transcript.jsonl` (created on the first recognized turn; one JSON object per line with
   `track_id`, `file`, `speaker`, optional `speaker_id`/`speaker_name`/`speaker_score`,
-  `start_ms`, `duration_ms`, `lang`, `lang_prob`, `text`), and the session-level
+  `start_ms`, `duration_ms`, `lang`, `lang_prob`, optional `in_scope_prob`, `text`), and the session-level
   `native.log` (that session's `transcribe-cpp`/ggml diagnostics and captured fd 2 writes,
   one `UTC-ms stamp level [source] message` physical line per message/fragment; diagnostic
   only and never read back). Local and UTC
@@ -162,7 +164,14 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   pinned GGUFs itself, so `Recorder::start_with_options` never stalls on model I/O. Each
   turn is read from disk, downmixed/resampled in memory to 16 kHz mono `f32` (cap
   `MAX_ASR_INPUT_MS`), language-identified, and recognized with `n_threads = 4` (2 for
-  language ID); empty recognition is not a failure and writes no file. `transcript.jsonl`
+  language ID); empty recognition is not a failure and writes no file. Language ID is never
+  restricted: `lang`/`lang_prob` stay the model's open-set label, and `in_scope_prob` records
+  `IN_SCOPE_LANGUAGES` (`en`, `es`) mass from that same unrestricted run (no extra inference,
+  no renormalized over-claiming; restricting the decision instead was measured on the real
+  intervention corpus and changed no labelled turn that carried text). A turn whose clip is
+  shorter than the language-ID model's `min_audio_ms` (500 ms, above the diarizer's 300 ms
+  minimum turn) is centered in silence by `pad_centered` for that call only; saved audio, raw
+  chunks and ASR input are never padded. `transcript.jsonl`
   is written as one buffer and `sync_all`ed per line (and again on stop), a failed append
   is rolled back to the last complete line and disables the writer, the reader tolerates a
   missing file and one truncated tail line, and the manifest stays schema v3
@@ -260,7 +269,7 @@ automated tests; use synthetic PCM with the worker functions or isolated null si
   live monitoring, pause/resume, bookmarks, dynamic source changes, or STT pipeline.
 - SIGINT/SIGTERM/SIGHUP are handled gracefully via `signal-hook`; SIGQUIT/SIGKILL and
   power loss still rely on periodic chunk flushes and next-open sink refresh.
-- Fixed VAD/diarization parameters (no config file yet); external `pactl` calls and
+- Fixed VAD/diarization parameters and a compile-time `IN_SCOPE_LANGUAGES` set (no config file yet); external `pactl` calls and
   blocking disk sync still have no timeouts.
 - Enrolled names come from a snapshot copy of the STT-TTS store in `speakers/`
   (`cp -a ../STT-TTS/speakers/. speakers/`; override with `DNOTETAKER_SPEAKER_STORE`);

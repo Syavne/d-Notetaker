@@ -11,8 +11,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use d_notetaker::transcribe::{
-  LANG_ID_VOXLINGUA107, ModelOverrides, PARAKEET_ULTRA, ParakeetTranscriber, Transcriber, read_wav,
-  resolve_model, sha256_file, to_16k_mono_f32, verify_model,
+  LANG_ID_VOXLINGUA107, ModelOverrides, PARAKEET_ULTRA, ParakeetTranscriber, Transcriber,
+  ms_to_samples, read_wav, resolve_model, sha256_file, to_16k_mono_f32, verify_model,
 };
 
 #[derive(serde::Deserialize)]
@@ -61,6 +61,7 @@ fn pinned_parakeet_ultra_reproduces_expected_fixture_text_and_language() {
   let mut transcriber = ParakeetTranscriber::open(&asr_path, Some(&langid_path))
     .expect("open pinned parakeet transcriber");
   let mut recognized = 0usize;
+  let mut checked_sub_floor = false;
   for fixture in &manifest.fixtures {
     let path = fixtures_dir.join(&fixture.file);
     assert_eq!(
@@ -97,8 +98,8 @@ fn pinned_parakeet_ultra_reproduces_expected_fixture_text_and_language() {
     let run_s = started.elapsed().as_secs_f64();
     let audio_s = fixture.frames as f64 / f64::from(fixture.sample_rate);
     println!(
-      "fixture={} audio_s={audio_s:.3} run_s={run_s:.3} text={:?} lang={:?} lang_p={:?}",
-      fixture.file, got.text, got.language, got.language_probability
+      "fixture={} audio_s={audio_s:.3} run_s={run_s:.3} text={:?} lang={:?} lang_p={:?} in_scope_p={:?}",
+      fixture.file, got.text, got.language, got.language_probability, got.in_scope_probability
     );
     assert_eq!(
       got.text, fixture.expected_text,
@@ -111,6 +112,39 @@ fn pinned_parakeet_ultra_reproduces_expected_fixture_text_and_language() {
       "{} language",
       fixture.file
     );
+    assert!(
+      got
+        .in_scope_probability
+        .is_some_and(|p| p.is_finite() && p > 0.5),
+      "{} in-scope probability must be recorded and clearly in scope: {:?}",
+      fixture.file,
+      got.in_scope_probability
+    );
+    if !checked_sub_floor {
+      checked_sub_floor = true;
+      // A turn below the language-ID 500 ms floor must still get language metadata
+      // through ParakeetTranscriber's internal pad; without it langid fails and the
+      // fallback reports no probability/in-scope mass.
+      let short = &samples[..samples.len().min(ms_to_samples(300))];
+      assert!(
+        short.len() < ms_to_samples(500),
+        "{} clip too short for the sub-floor check",
+        fixture.file
+      );
+      let short_got = transcriber
+        .transcribe(short)
+        .expect("transcribe sub-floor clip");
+      assert!(
+        short_got.language.is_some()
+          && short_got.language_probability.is_some()
+          && short_got.in_scope_probability.is_some(),
+        "{} sub-floor clip lost language metadata: lang={:?} lang_p={:?} in_scope_p={:?}",
+        fixture.file,
+        short_got.language,
+        short_got.language_probability,
+        short_got.in_scope_probability
+      );
+    }
     recognized += 1;
   }
   assert_eq!(

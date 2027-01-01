@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use d_notetaker::diarization::{SherpaSpeakerEmbedder, SpeakerEmbedder};
 use d_notetaker::pulse::{SampleFormat, SampleSpec};
 use d_notetaker::transcribe::{
-  LANG_ID_VOXLINGUA107, PARAKEET_ULTRA, read_wav, resolve_model, to_16k_mono_f32,
+  IN_SCOPE_LANGUAGES, LANG_ID_VOXLINGUA107, PARAKEET_ULTRA, in_scope_mass, ms_to_samples,
+  pad_centered, read_wav, resolve_model, to_16k_mono_f32,
 };
 use d_notetaker::vad::{SpeechDetector, WebrtcVad};
 use transcribe_cpp::{
@@ -61,6 +62,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     .file_name()
     .map(|name| name.to_string_lossy().starts_with("en-"))
     .unwrap_or(false);
+  let known_language = if english_fixture {
+    Some("en")
+  } else if fixture
+    .file_name()
+    .map(|name| name.to_string_lossy().starts_with("es-"))
+    .unwrap_or(false)
+  {
+    Some("es")
+  } else {
+    None
+  };
 
   let wav = read_wav(&fixture)?;
   let pcm = to_16k_mono_f32(&wav.spec, &wav.pcm)?;
@@ -150,14 +162,76 @@ fn main() -> Result<(), Box<dyn Error>> {
     "the language-ID stack returned no candidate"
   );
 
+  // The transcript worker records how much of the language-ID confidence belongs to the
+  // languages this deployment serves, taken from the same unrestricted run.
+  let mass = in_scope_mass(&lang);
+  println!("in_scope_mass={mass:.3} in_scope={IN_SCOPE_LANGUAGES:?}");
+  if let Some(top) = candidate
+    && IN_SCOPE_LANGUAGES.contains(&top.code.as_str())
+  {
+    assert!(
+      mass + 1e-6 >= top.p,
+      "in-scope mass must contain the in-scope top-1 probability: mass {mass} < p {}",
+      top.p
+    );
+  }
+
+  // The transcript worker pads clips under the language-ID floor (a diarizer island can be
+  // as short as the 300 ms minimum turn, VoxLingua107 refuses anything under `min_audio_ms`).
+  let floor_samples = ms_to_samples(lid_model.langid_info()?.min_audio_ms);
+  assert!(
+    floor_samples > 0,
+    "language-ID floor must be a positive window"
+  );
+  let clip: Vec<f32> = pcm.iter().take(floor_samples / 2).copied().collect();
+  assert!(
+    clip.len() < floor_samples,
+    "fixture too short to exercise the padded path"
+  );
+  assert!(
+    lid.run(&clip, &LangIdOptions::default()).is_err(),
+    "the language-ID floor is not real: a {}/{} ms clip ran unpadded",
+    clip.len() / 16,
+    floor_samples / 16
+  );
+  let short = lid.run(
+    &pad_centered(&clip, floor_samples),
+    &LangIdOptions::default(),
+  )?;
+  println!(
+    "padded_clip_lang={:?} clip_ms={} floor_ms={}",
+    short.code(),
+    clip.len() / 16,
+    floor_samples / 16
+  );
+  assert!(
+    short.code().is_some(),
+    "a sub-floor clip must still get a language through pad_centered"
+  );
+  if pcm.len() >= floor_samples {
+    assert!(
+      matches!(
+        pad_centered(&pcm, floor_samples),
+        std::borrow::Cow::Borrowed(_)
+      ),
+      "a clip already at the floor must be borrowed, never copied"
+    );
+  }
+
   // Fixture-specific expectations keep the gate honest about the *content*, not just the
   // symbols. Only applied to the known synthetic fixtures.
-  if english_fixture {
+  if let Some(expected) = known_language {
     assert_eq!(
       candidate.map(|c| c.code.clone()).as_deref(),
-      Some("en"),
-      "language ID misread the English fixture"
+      Some(expected),
+      "language ID misread the {expected} fixture"
     );
+    assert!(
+      mass > 0.5,
+      "the {expected} fixture must land clearly inside {IN_SCOPE_LANGUAGES:?}: mass {mass:.3}"
+    );
+  }
+  if english_fixture {
     assert!(
       text.to_lowercase().contains("meeting"),
       "parakeet-ultra did not recognize the known English fixture: {text:?}"

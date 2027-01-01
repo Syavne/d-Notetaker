@@ -2027,6 +2027,7 @@ mod tests {
         text: self.0.to_string(),
         language: Some("en".to_string()),
         language_probability: Some(0.9),
+        in_scope_probability: Some(0.95),
       })
     }
   }

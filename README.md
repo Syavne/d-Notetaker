@@ -38,6 +38,14 @@ manifest.
   content fingerprint, so a replaced or edited file is re-hashed instead of trusted. Expect roughly 0.8 GiB resident while
   transcription is on (the 740 MB GGUF plus the ASR runtime); the worker uses 4 inference
   threads and the language-ID session 2, always below the capture threads in priority.
+- Language ID is reported, never restricted: each transcript line keeps the model's open-set
+  `lang`/`lang_prob` and adds `in_scope_prob`, the open-set probability mass on the served
+  languages (`IN_SCOPE_LANGUAGES` = `en`, `es`), computed from the same run so it costs no
+  extra inference. Near 1.0 means the turn clearly is one of them, near 0.0 that it probably
+  is neither; restricting the decision instead would only re-label turns that carry no
+  recognizable text while reporting them at inflated confidence. Turns shorter than the
+  language-ID model's 500 ms floor are centered in silence for that call only, so a 300 ms
+  island still gets a language while saved audio and ASR input stay untouched.
 - Optional read-only speaker-name store in `speakers/` (gitignored), copied from the
   STT-TTS enrollment store: `speakers/speakers.json` + `speakers/prototypes.npz`. Refresh
   it with `cp -a ../STT-TTS/speakers/. speakers/` after enrolling or retiring profiles;
@@ -154,7 +162,8 @@ notes/
 - `transcript.jsonl` sits in the session directory, is created on the first recognized
   turn, and holds one JSON object per line: `track_id`, `file` (the intervention WAV),
   `speaker` (`S1..Sn`/`U`), `speaker_id`/`speaker_name`/`speaker_score` (only when the
-  speaker store matched), `start_ms`, `duration_ms`, `lang`, `lang_prob`, `text`. Each
+  speaker store matched), `start_ms`, `duration_ms`, `lang`, `lang_prob`, optional
+  `in_scope_prob` (mass on `en`+`es`), `text`. Each
   line is written in one buffer and `sync_all`ed as it is appended (and again on stop), so a
   crash costs at most the line being written, even against power loss; a truncated final
   line is skipped when reading, and a failed append is rolled back so the file can never
@@ -283,9 +292,12 @@ binary, which is where the sherpa-onnx / `webrtc-vad` / `transcribe-cpp` symbol 
 would reappear. It runs with defaults (pinned models, EN fixture, positional overrides
 allowed) and **asserts**: the VAD classifies the fixture as speech, parakeet-ultra produces
 non-empty text that recognizes the known English fixture (`contains("meeting")`), the
-language ID says `en`, and the TitaNet embedding of the same audio drifts by less than
-`1e-3` before and after the ASR model loads. Exact fixture text and language are asserted by
-the ignored `live_transcribe` gate against the fixture manifest. Run it after
+language ID says `en` with an `en`+`es` in-scope mass above 0.5, a clip under the
+language-ID 500 ms floor yields a language only through `pad_centered` (and is rejected
+unpadded), and the TitaNet embedding of the same audio drifts by less than
+`1e-3` before and after the ASR model loads. Exact fixture text and language (plus
+in-scope mass and a sub-floor clip through `ParakeetTranscriber`) are asserted by the
+ignored `live_transcribe` gate against the fixture manifest. Run it after
 any dependency change; `transcribe-cpp`, `sherpa-onnx`, `webrtc-vad` and `zip` are all
 pinned with `=` because a silent version move in one of them is what breaks the combined
 link. The pinned ASR fixtures live in `tests/fixtures/asr/` (synthetic TTS only, with a
@@ -334,7 +346,7 @@ formats/rates, silence, and noise.
 | `src/wav.rs` | Chunked WAV writer with header patching and syncs |
 | `src/vad.rs` | WebRTC VAD detector (native-format 16 kHz mono copy), speech gate, pre-roll/pending buffers, RMS floor |
 | `src/diarization.rs` | In-process TitaNet/sherpa-onnx embedder, online speaker clusters, streaming island splitter, live intervention writer |
-| `src/transcribe.rs` | Pinned GGUF specs, model resolution/verification (size + cached sha256), WAV decode, 16 kHz mono conversion, language ID, `Transcriber` seam over `transcribe-cpp` |
+| `src/transcribe.rs` | Pinned GGUF specs, model resolution/verification (size + cached sha256), WAV decode, 16 kHz mono conversion, language ID with `IN_SCOPE_LANGUAGES` mass and `pad_centered` floor pad, `Transcriber` seam over `transcribe-cpp` |
 | `src/speakers.rs` | Read-only STT-TTS speaker store loader (`speakers.json` + `prototypes.npz`) and cosine matcher |
 | `src/transcript.rs` | `TranscriptEntry`, crash-safe `transcript.jsonl` writer/reader, byte-bounded supervised transcript worker |
 | `src/native_log.rs` | Process-global `transcribe-cpp`/ggml log sink plus fd 2 pipe capture: bounded preview, per-session `native.log`, byte cap |
