@@ -24,7 +24,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::diarization::{FinalizedTurn, SplitReason, TurnSink};
-use crate::speaker_map::{AutoIdentity, session_speakers_path, update_auto_mapping};
+use crate::speaker_map::{
+  AutoEvidence, SessionSpeakers, session_auto_speakers_path, session_speakers_path,
+  update_auto_evidence,
+};
 use crate::transcribe::{
   ModelOverrides, PARAKEET_ULTRA, ParakeetTranscriber, Transcriber, hf_cache_roots, read_wav,
   resolve_model_with_roots, to_16k_mono_f32,
@@ -73,7 +76,8 @@ pub struct TranscriptEntry {
   /// Track-local diarizer label: `S1..Sn` or `U`.
   pub speaker: String,
   /// Legacy embedded identity fields, read only from transcripts written before the
-  /// mutable session `speakers.json` sidecar. New lines leave them `None` and omit them.
+  /// session speaker maps (`speakers.json`/`speakers.auto.json`). New lines leave them
+  /// `None` and omit them.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub speaker_id: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -549,7 +553,8 @@ impl TranscriptWorker {
     F: FnOnce() -> Result<Box<dyn Transcriber>> + Send + 'static,
   {
     let path = transcript_path(session_dir);
-    let speakers_path = session_speakers_path(session_dir);
+    let auto_evidence_path = session_auto_speakers_path(session_dir);
+    let manual_path = session_speakers_path(session_dir);
     let (queue, receiver) = TranscriptQueue::new(
       shared.clone(),
       TRANSCRIPT_QUEUE_MESSAGES,
@@ -561,7 +566,8 @@ impl TranscriptWorker {
     let closed_for_thread = queue.closed.clone();
     let shared_for_panic = shared.clone();
     let path_for_thread = path.clone();
-    let speakers_path_for_thread = speakers_path;
+    let auto_evidence_path_for_thread = auto_evidence_path;
+    let manual_path_for_thread = manual_path;
     let handle = thread::Builder::new()
       .name("transcript".to_string())
       .spawn(move || {
@@ -574,7 +580,8 @@ impl TranscriptWorker {
             closed_for_thread,
             shared_for_run,
             path_for_thread,
-            speakers_path_for_thread,
+            auto_evidence_path_for_thread,
+            manual_path_for_thread,
             track_ids,
             shutdown_budget,
             factory,
@@ -678,7 +685,8 @@ fn run_worker<F>(
   closed: Arc<AtomicBool>,
   shared: Arc<TranscriptShared>,
   path: PathBuf,
-  speakers_path: PathBuf,
+  auto_evidence_path: PathBuf,
+  manual_path: PathBuf,
   track_ids: Vec<String>,
   shutdown_budget: Duration,
   factory: F,
@@ -724,7 +732,8 @@ where
         &mut writer,
         &turn,
         &track_ids,
-        &speakers_path,
+        &auto_evidence_path,
+        &manual_path,
         &shared,
       ),
       None => {
@@ -753,9 +762,29 @@ fn process_turn(
   writer: &mut TranscriptWriter,
   turn: &FinalizedTurn,
   track_ids: &[String],
-  speakers_path: &Path,
+  auto_evidence_path: &Path,
+  manual_path: &Path,
   shared: &TranscriptShared,
 ) {
+  let track_id = track_ids
+    .get(turn.track_index)
+    .cloned()
+    .unwrap_or_else(|| format!("track-{}", turn.track_index));
+  let manual_override = SessionSpeakers::load(manual_path)
+    .map(|map| map.entry(&track_id, &turn.speaker).is_some())
+    .unwrap_or(false);
+  if !manual_override && (turn.matched_id.is_some() || !turn.candidates.is_empty()) {
+    let evidence = AutoEvidence {
+      speaker_id: turn.matched_id.as_deref(),
+      speaker_name: turn.matched_name.as_deref(),
+      speaker_score: turn.matched_score,
+      candidates: &turn.candidates,
+    };
+    if let Err(error) = update_auto_evidence(auto_evidence_path, &track_id, &turn.speaker, evidence)
+    {
+      shared.set_problem(format!("session speaker evidence update failed: {error:#}"));
+    }
+  }
   let Some(path) = turn.path.as_ref() else {
     shared.count_dropped("turn has no audio file");
     return;
@@ -786,25 +815,11 @@ fn process_turn(
     // Nothing recognizable (silence, noise): not a failure, and no line is written.
     return;
   }
-  let track_id = track_ids
-    .get(turn.track_index)
-    .cloned()
-    .unwrap_or_else(|| format!("track-{}", turn.track_index));
-  if let Some(speaker_id) = turn.matched_id.as_deref() {
-    let identity = AutoIdentity {
-      speaker_id,
-      speaker_name: turn.matched_name.as_deref(),
-      speaker_score: turn.matched_score,
-    };
-    if let Err(error) = update_auto_mapping(speakers_path, &track_id, &turn.speaker, identity) {
-      shared.set_problem(format!("session speaker map update failed: {error:#}"));
-    }
-  }
   let entry = TranscriptEntry {
     track_id,
     file: turn.file.clone(),
     speaker: turn.speaker.clone(),
-    // Identity is mutable and lives in the session speakers.json sidecar.
+    // Identity is mutable and lives in the session speaker map, never in transcript lines.
     speaker_id: None,
     speaker_name: None,
     speaker_score: None,
@@ -1006,6 +1021,11 @@ mod tests {
       matched_id: Some("spk_0001".to_string()),
       matched_name: Some("Ada Q".to_string()),
       matched_score: Some(0.91),
+      candidates: vec![crate::speakers::SpeakerCandidate {
+        profile_id: "spk_0001".to_string(),
+        name: Some("Ada Q".to_string()),
+        score: 0.91,
+      }],
       turn_seq: 1,
       segment_seq: 1,
       gap_before_ms: 0,
@@ -1182,15 +1202,19 @@ mod tests {
     assert_eq!(entry.lang.as_deref(), Some("en"));
     assert_eq!(
       entry.speaker_id, None,
-      "new lines defer identity to the sidecar"
+      "new lines defer identity to the session speaker maps"
     );
     assert_eq!(entry.speaker_name, None);
     assert_eq!(entry.duration_ms, 100);
-    let map = crate::speaker_map::SessionSpeakers::load_for_session(&dir).expect("sidecar");
-    assert_eq!(
-      map.resolve(&entry.track_id, &entry.speaker, None, None),
-      "Ada Q"
-    );
+    let auto =
+      crate::speaker_map::SessionAutoSpeakers::load_for_session(&dir).expect("auto evidence");
+    let auto_entry = auto
+      .entry(&entry.track_id, &entry.speaker)
+      .expect("auto entry");
+    let resolved =
+      crate::speaker_map::resolve_identity(None, Some(auto_entry), &entry.speaker, None, None);
+    assert_eq!(resolved.display_name, "Ada Q");
+    assert_eq!(resolved.source, crate::speaker_map::IdentitySource::Auto);
     assert_eq!(shared.written(), 1);
     assert_eq!(shared.dropped(), 0);
     assert!(shared.available());
@@ -1198,10 +1222,118 @@ mod tests {
   }
 
   #[test]
-  fn new_transcript_lines_defer_identity_to_session_speakers() {
-    let dir = temp_dir("sidecar-identity");
+  fn worker_writes_auto_evidence_for_unmatched_candidates() {
+    let dir = temp_dir("worker-auto-candidates");
     let shared = Arc::new(TranscriptShared::new());
-    let worker = fake_worker(&dir, shared.clone(), &["hello sidecar"]);
+    let worker = fake_worker(&dir, shared.clone(), &["hello candidates"]);
+    let mut turn = intervention_turn(&dir, "turn.wav", 16_000, 1_600);
+    turn.speaker = "S2".to_string();
+    turn.matched_id = None;
+    turn.matched_name = None;
+    turn.matched_score = None;
+    let candidates = vec![crate::speakers::SpeakerCandidate {
+      profile_id: "spk_0009".to_string(),
+      name: Some("Grace".to_string()),
+      score: 0.58,
+    }];
+    turn.candidates = candidates.clone();
+    let queue = worker.queue().expect("queue");
+    queue.publish(&turn);
+    drop(queue);
+    let summary = worker.shutdown();
+    assert_eq!(summary.written, 1, "{summary:?}");
+    assert_eq!(summary.dropped, 0);
+
+    let auto = crate::speaker_map::SessionAutoSpeakers::load_for_session(&dir).expect("auto");
+    let entry = auto.entry("01-mic", "S2").expect("candidate-only entry");
+    assert!(entry.speaker_id.is_none());
+    assert!(entry.speaker_score.is_none());
+    assert_eq!(entry.candidates, candidates);
+    let entries = read_transcript(&transcript_path(&dir)).expect("transcript");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].speaker, "S2");
+    assert_eq!(entries[0].speaker_id, None);
+    fs::remove_dir_all(dir).unwrap();
+  }
+
+  #[test]
+  fn manual_override_freezes_and_resumes_auto_evidence() {
+    let dir = temp_dir("worker-manual-freeze");
+    let auto_path = crate::speaker_map::session_auto_speakers_path(&dir);
+    let manual_path = crate::speaker_map::session_speakers_path(&dir);
+    let old_candidates = vec![crate::speakers::SpeakerCandidate {
+      profile_id: "spk_0001".to_string(),
+      name: Some("Ada Q".to_string()),
+      score: 0.70,
+    }];
+    crate::speaker_map::update_auto_evidence(
+      &auto_path,
+      "01-mic",
+      "S1",
+      crate::speaker_map::AutoEvidence {
+        speaker_id: Some("spk_0001"),
+        speaker_name: Some("Ada Q"),
+        speaker_score: Some(0.70),
+        candidates: &old_candidates,
+      },
+    )
+    .expect("seed auto evidence");
+    crate::speaker_map::set_manual_identity(&manual_path, "01-mic", "S1", None, Some("Efren"))
+      .expect("manual override");
+
+    let shared = Arc::new(TranscriptShared::new());
+    let worker = fake_worker(&dir, shared.clone(), &["hello manual"]);
+    let turn = intervention_turn(&dir, "turn.wav", 16_000, 1_600);
+    let queue = worker.queue().expect("queue");
+    queue.publish(&turn);
+    drop(queue);
+    let summary = worker.shutdown();
+    assert_eq!(summary.written, 1, "{summary:?}");
+    assert_eq!(summary.dropped, 0);
+    let entry = crate::speaker_map::SessionAutoSpeakers::load(&auto_path)
+      .expect("auto")
+      .entry("01-mic", "S1")
+      .cloned()
+      .expect("frozen entry");
+    assert_eq!(entry.speaker_score, Some(0.70));
+    assert_eq!(entry.candidates, old_candidates);
+    assert_eq!(
+      crate::speaker_map::SessionSpeakers::load(&manual_path)
+        .unwrap()
+        .entry("01-mic", "S1")
+        .unwrap()
+        .speaker_name
+        .as_deref(),
+      Some("Efren")
+    );
+
+    // Clearing the manual override lets later turns resume automatic evidence updates.
+    crate::speaker_map::clear_manual_identity(&manual_path, "01-mic", "S1").unwrap();
+    let shared = Arc::new(TranscriptShared::new());
+    let worker = fake_worker(&dir, shared.clone(), &["hello auto"]);
+    let turn = intervention_turn(&dir, "turn2.wav", 16_000, 1_600);
+    let queue = worker.queue().expect("queue");
+    queue.publish(&turn);
+    drop(queue);
+    let summary = worker.shutdown();
+    assert_eq!(summary.written, 1, "{summary:?}");
+    let entry = crate::speaker_map::SessionAutoSpeakers::load(&auto_path)
+      .expect("auto")
+      .entry("01-mic", "S1")
+      .cloned()
+      .expect("updated entry");
+    assert_eq!(entry.speaker_score, Some(0.91));
+    assert_eq!(entry.candidates.len(), 1);
+    assert_eq!(entry.candidates[0].profile_id, "spk_0001");
+    assert!(entry.candidates[0].score > 0.9);
+    fs::remove_dir_all(dir).unwrap();
+  }
+
+  #[test]
+  fn new_transcript_lines_defer_identity_to_session_speakers() {
+    let dir = temp_dir("speaker-maps-identity");
+    let shared = Arc::new(TranscriptShared::new());
+    let worker = fake_worker(&dir, shared.clone(), &["hello maps"]);
     let turn = intervention_turn(&dir, "turn.wav", 16_000, 1_600);
     let queue = worker.queue().expect("queue");
     queue.publish(&turn);
@@ -1224,16 +1356,23 @@ mod tests {
     assert_eq!(entries[0].speaker, "S1");
     assert_eq!(entries[0].speaker_id, None);
 
-    let map_path = crate::speaker_map::session_speakers_path(&dir);
-    let map = crate::speaker_map::SessionSpeakers::load(&map_path).expect("sidecar");
-    let entry = map.entry("01-mic", "S1").expect("auto mapping");
+    let auto_path = crate::speaker_map::session_auto_speakers_path(&dir);
+    let auto = crate::speaker_map::SessionAutoSpeakers::load(&auto_path).expect("auto evidence");
+    let entry = auto.entry("01-mic", "S1").expect("auto mapping");
     assert_eq!(entry.speaker_id.as_deref(), Some("spk_0001"));
     assert_eq!(entry.speaker_name.as_deref(), Some("Ada Q"));
     assert_eq!(entry.speaker_score, Some(0.91));
-    assert_eq!(entry.source, crate::speaker_map::SpeakerSource::Auto);
-    assert_eq!(map.resolve("01-mic", "S1", None, None), "Ada Q");
+    assert_eq!(entry.candidates.len(), 1);
+    assert_eq!(
+      crate::speaker_map::resolve_identity(None, Some(entry), "S1", None, None).display_name,
+      "Ada Q"
+    );
+    assert!(
+      !crate::speaker_map::session_speakers_path(&dir).exists(),
+      "the worker must not write the manual override file"
+    );
 
-    // Legacy line: embedded fields still read and resolve when the sidecar has no entry.
+    // Legacy line: embedded fields still read and resolve when the speaker maps have no entry.
     let legacy = concat!(
       "{\"track_id\":\"01-mic\",",
       "\"file\":\"01-mic/interventions/000001_S1_000000000ms.wav\",",
@@ -1244,32 +1383,37 @@ mod tests {
     let legacy_entry = serde_json::from_str::<TranscriptEntry>(legacy.trim()).expect("legacy");
     assert_eq!(legacy_entry.speaker_name.as_deref(), Some("Octavio"));
     assert_eq!(
-      map.resolve(
-        &legacy_entry.track_id,
+      crate::speaker_map::resolve_identity(
+        None,
+        None,
         &legacy_entry.speaker,
         legacy_entry.speaker_id.as_deref(),
         legacy_entry.speaker_name.as_deref()
-      ),
+      )
+      .display_name,
       "Octavio"
     );
 
-    // Sidecar wins over legacy embedded identity once a label is mapped.
-    let mut edited = map.clone();
-    edited
-      .tracks
-      .entry("01-mic".to_string())
-      .or_default()
-      .insert(
-        "S2".to_string(),
-        crate::speaker_map::SpeakerLabelEntry {
-          speaker_id: Some("spk_0001".to_string()),
-          speaker_name: Some("Efren".to_string()),
-          speaker_score: None,
-          source: crate::speaker_map::SpeakerSource::Manual,
-        },
-      );
+    // Manual override wins over legacy and automatic evidence.
+    let manual_path = crate::speaker_map::session_speakers_path(&dir);
+    crate::speaker_map::set_manual_identity(
+      &manual_path,
+      "01-mic",
+      "S2",
+      Some("spk_0001"),
+      Some("Efren"),
+    )
+    .expect("manual override");
+    let manual = crate::speaker_map::SessionSpeakers::load(&manual_path).expect("manual map");
     assert_eq!(
-      edited.resolve("01-mic", "S2", Some("spk_0002"), Some("Octavio")),
+      crate::speaker_map::resolve_identity(
+        manual.entry("01-mic", "S2"),
+        Some(entry),
+        "S2",
+        Some("spk_0002"),
+        Some("Octavio")
+      )
+      .display_name,
       "Efren"
     );
     fs::remove_dir_all(dir).unwrap();
@@ -1340,6 +1484,7 @@ mod tests {
       matched_id: None,
       matched_name: None,
       matched_score: None,
+      candidates: Vec::new(),
       turn_seq: 1,
       segment_seq: 1,
       gap_before_ms: 0,
@@ -1494,6 +1639,7 @@ mod tests {
       matched_id: None,
       matched_name: None,
       matched_score: None,
+      candidates: Vec::new(),
       turn_seq: 1,
       segment_seq: 1,
       gap_before_ms: 0,
@@ -1536,6 +1682,7 @@ mod tests {
       matched_id: None,
       matched_name: None,
       matched_score: None,
+      candidates: Vec::new(),
       turn_seq: 1,
       segment_seq: 1,
       gap_before_ms: 0,
@@ -1569,6 +1716,7 @@ mod tests {
       matched_id: None,
       matched_name: None,
       matched_score: None,
+      candidates: Vec::new(),
       turn_seq: 1,
       segment_seq: 1,
       gap_before_ms: 0,

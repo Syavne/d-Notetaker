@@ -122,35 +122,50 @@ and whether live splitting is on:
 
 | Key | Recording action |
 |---|---|
-| `↑` / `↓` | Scroll transcript history one wrapped row |
-| `PgUp` / `PgDn` | Scroll transcript history one page |
+| `↑` / `↓` | Scroll transcript history one wrapped row (or select a speaker when the panel is focused) |
+| `PgUp` / `PgDn` | Scroll transcript history one page (or move five speakers in the panel) |
+| `Tab` | Toggle focus between the transcript and the right-side Speakers panel |
+| `e` | Edit the selected speaker label (choose an enrolled profile, type a manual name, or restore automatic) |
 | `s` / `Enter` | Stop, finalize, and open the transcript review screen |
 | `q` / `Ctrl-C` | Stop, finalize, and quit |
 
 While recording, a transcript pane under the track list shows the recognized turns of
 this session as they land (newest at the bottom, with a red warning line if any turn was
-dropped, and the recorder's own reason when transcription is off). While the recogniser is
+dropped, and the recorder's own reason when transcription is off), and a Speakers panel
+on the right lists each detected track/local label with its identity (`manual`, `auto`
+with score, `legacy`, or `unmatched`). The transcript history itself shows only the
+immutable labels: each turn has a header line with the local wall-clock time in cyan and
+the track-qualified label in yellow (`14:05:09 01·S2`), followed by the recognized
+transcript text. Identity changes update the panel immediately without rewriting history
+or transcript lines. While the recogniser is
 behind, a yellow `recogniser backlog: <size> queued` line (rendered in B/KiB/MiB/GiB) shows
 how much captured audio is still waiting to be transcribed — that is the backlog the
 30-second stop budget has to drain before it starts dropping the newest turns; the
-dropped-turn counter stays the loss record. Each turn uses two
-parts: a header line with the local wall-clock time in cyan and track-qualified speaker
-label in yellow (`14:05:09 01·S2`, or `01·Ada Q` when a name from the speaker store
-matched), followed by the recognized transcript text. Text wraps to the pane width (long
+dropped-turn counter stays the loss record. Text wraps to the pane width (long
 words are split) so nothing is clipped. The pane follows the newest turns until you scroll
 up with `↑`/`PgUp`; scrolling back down to the last page with `↓`/`PgDn` resumes following.
+The editor opened with `e` works during recording and in Review: `↑`/`↓` select an
+auto candidate (scored), any confirmed enrolled profile, or the final `✎ Type a name…`
+row; `Enter` on a profile saves it as a manual override, and `Enter` on `✎ Type a name…`
+(or the `m` shortcut) switches to typing a free-form name for an unenrolled or confused
+speaker; `r` restores the automatic suggestion by deleting the manual override; `Esc`
+cancels/backs out. While a manual override exists, automatic identity matching and
+`speakers.auto.json` updates are skipped for that label (the last auto evidence stays
+frozen for `r`), and clearing the override resumes automatic updates on later turns.
 After `s` / `Enter`, the review screen shows that session's
-transcript grouped per track in the same two-line format, with local time derived from
-the session's local start and each turn's offset. Long sentences wrap inside the pane
-while `↑`/`↓` still step whole transcript lines, and the screen's status line repeats
-the session's start-time notes (live splitting, speaker-store hashes, transcript off
-reason):
+transcript grouped per track in the same two-line label-only format, with local time derived from
+the session's local start and each turn's offset, plus the same right-side Speakers panel.
+Long sentences wrap inside the pane while `↑`/`↓` still step whole transcript lines, and
+the screen's status line repeats the session's start-time notes (live splitting,
+speaker-store hashes, transcript off reason):
 
 | Key | Transcript review action |
 |---|---|
-| `↑` / `↓` | Scroll one transcript line (wrapped lines included) |
-| `PgUp` / `PgDn` | Scroll one page |
+| `↑` / `↓` | Scroll one transcript line (wrapped lines included), or select a speaker when the panel is focused |
+| `PgUp` / `PgDn` | Scroll one page, or move five speakers in the focused panel |
 | `Home` / `End` | Jump to start / last page (the newest line is always reachable) |
+| `Tab` | Toggle focus between the transcript and the Speakers panel |
+| `e` | Edit the selected speaker label (same editor as during recording) |
 | `Enter` / `Esc` | Back to the picker |
 | `q` / `Ctrl-C` | Quit |
 
@@ -181,7 +196,8 @@ notes/
     │   └── interventions/
     │       └── 000001_S1_000000040ms.wav
     ├── transcript.jsonl                      # one JSON object per recognized turn
-    ├── speakers.json                         # mutable per-track label -> identity map
+    ├── speakers.json                         # manual per-track label -> identity overrides
+    ├── speakers.auto.json                    # automatic identity evidence + candidates
     └── native.log                            # timestamped transcribe-cpp / ggml diagnostics
 ```
 
@@ -206,12 +222,10 @@ notes/
   line is skipped when reading, and a failed append is rolled back so the file can never
   gain a corrupt mid-file line. New lines omit `speaker_id`/`speaker_name`/`speaker_score`
   (legacy lines with those optional fields still read and act as fallback).
-- `speakers.json` is the mutable session-level **speaker map** (distinct from the enrolled
-  store at `speakers/speakers.json`). It is created/updated by the transcript worker when
-  a turn carries a confident store match. Edit it only after recording stops (for example
-  while the Review screen is open, which reloads it as it changes); the transcript worker
-  owns the file during an active recording, so edits made while recording can be
-  overwritten and are not supported:
+- `speakers.json` is the mutable session-level **manual speaker map** (distinct from the
+  enrolled store at `speakers/speakers.json`), written by the TUI speaker panel's editor;
+  edits through the panel are safe during an active recording or in Review without racing
+  the transcript worker, while direct raw-file edits during recording are not supported:
   ```json
   {
     "version": 1,
@@ -219,23 +233,29 @@ notes/
       "01-radeon-high-definition-audio-controller": {
         "S2": {
           "speaker_id": "spk_0005",
-          "speaker_name": "Elvis Avelardo García Rosales",
-          "speaker_score": 0.81,
-          "source": "auto"
+          "speaker_name": "Elvis Avelardo García Rosales"
         }
       }
     }
   }
   ```
   Keys are `track_id` then local label (`S1..Sn`/`U`), so labels on different tracks never
-  collide. `source` is `auto` or `manual`; an omitted `source` defaults to `manual` (the
-  safest choice for hand-written entries), and auto updates never overwrite manual entries
-  or a better existing auto score. Only `speaker_id` (enrolled store profile) and/or
-  `speaker_name` are needed to name a label manually; the score is optional match evidence.
-  Writes are atomic via `speakers.json.tmp` + rename. The live transcript pane reloads the
-  worker's updates as the map changes and the review screen refreshes it while open; a
-  missing/corrupt map falls back to legacy transcript identity fields, then the local
-  label (a corrupt map is reported on the review info line and clears once fixed).
+  collide. Entries are manual overrides; `speaker_id` (enrolled store profile) and/or
+  `speaker_name` are enough, and the editor removes an entry to restore the automatic
+  suggestion. Writes are atomic via `speakers.json.tmp` + rename. The panel is the
+  supported editor; direct raw-file edits are still possible for stopped sessions but are
+  not needed.
+- `speakers.auto.json` is the transcript worker's **automatic evidence** file, also
+  written atomically via `speakers.auto.json.tmp` + rename. Each
+  `tracks.<track_id>.<local_label>` entry holds the policy-approved automatic match
+  (`speaker_id`, `speaker_name`, `speaker_score`; keeps the best score seen) and the latest
+  top-5 `candidates` (`profile_id`, `name`, `score`) from the enrolled store, including
+  below-threshold or ambiguous matches. It is owned by the transcript worker; do not
+  hand-edit it while recording. Display resolution precedence is manual entry, then
+  automatic evidence, then legacy embedded identity fields in old transcript lines, then
+  the local label. A missing map falls back silently; a corrupt map is reported on the
+  Speakers panel (or the recording transcript status line when the panel is hidden) and
+  on the review info line, and the error clears once fixed.
 - `native.log` sits in the session directory from the moment the recording starts and holds
   the `transcribe-cpp`/ggml diagnostics of that session (backend selection, weight
   memory-mapping and promotion, scheduler buffers, per-decode timings). Every physical line
@@ -347,10 +367,11 @@ notes/
   0.10. The migrated-store centroid band measures worst self 0.9181 / best cross 0.6244,
   worst self margin 0.3464, and non-speech controls 0.11–0.14 (the ignored
   `live_speakers` gate asserts every profile centroid matches under the policy and controls
-  do not). Identity is written to the mutable session `speakers.json` (see above) rather
-  than embedded in new transcript lines; manual entries override auto matching, and an
-  unnamed enrolled profile labels by its profile id. Duplicated sources (a mic plus the
-  monitor it feeds) are transcribed separately; duplicates are not collapsed.
+  do not). The worker writes automatic identity evidence and top candidates to the
+  mutable session `speakers.auto.json` rather than embedding identity in new transcript
+  lines; manual overrides live in `speakers.json` and win over auto matching (see above),
+  and an unnamed enrolled profile labels by its profile id. Duplicated sources (a mic plus
+  the monitor it feeds) are transcribed separately; duplicates are not collapsed.
 - **No conversion/compression:** files are uncompressed PCM WAV (or IEEE float WAV for
   `float32le`). Storage for a long call is roughly `rate × channels × bytes/sample ×
   duration`; check free space before multi-hour sessions.
@@ -435,12 +456,12 @@ formats/rates, silence, and noise.
 | `src/vad.rs` | WebRTC VAD detector (native-format 16 kHz mono copy), speech gate, pre-roll/pending buffers, RMS floor |
 | `src/diarization.rs` | In-process TitaNet/sherpa-onnx embedder, online speaker clusters, streaming island splitter, live intervention writer |
 | `src/transcribe.rs` | Pinned GGUF specs, model resolution/verification (size + cached sha256), WAV decode, 16 kHz mono conversion, language ID with `IN_SCOPE_LANGUAGES` mass and `pad_centered` floor pad, `Transcriber` seam over `transcribe-cpp` |
-| `src/speakers.rs` | Read-only STT-TTS speaker store loader (`speakers.json` + `prototypes.npz`) and centroid/threshold/margin cosine matcher |
-| `src/speaker_map.rs` | Mutable session `speakers.json` sidecar: per-track label identity, atomic writes, manual protection, auto improvement, legacy/local fallback |
-| `src/transcript.rs` | `TranscriptEntry`, crash-safe `transcript.jsonl` writer/reader, sidecar auto update, byte-bounded supervised transcript worker |
+| `src/speakers.rs` | Read-only STT-TTS speaker store loader (`speakers.json` + `prototypes.npz`), centroid/threshold/margin cosine matcher, top candidates, enrolled profile descriptors |
+| `src/speaker_map.rs` | Session identity: manual `speakers.json` overrides, worker-owned `speakers.auto.json` evidence/candidates, atomic writes, resolution precedence |
+| `src/transcript.rs` | `TranscriptEntry`, crash-safe `transcript.jsonl` writer/reader, automatic evidence update, byte-bounded supervised transcript worker |
 | `src/native_log.rs` | Process-global `transcribe-cpp`/ggml log sink plus fd 2 pipe capture: bounded preview, per-session `native.log`, byte cap |
 | `src/recorder.rs` | Recorder orchestration, `parec` workers, supervised diarizer threads/bounded queue, transcript worker wiring, native log/stderr capture lifecycle, chunk rotation, status |
-| `src/tui.rs` | Ratatui picker/recording UI, live-split checkbox, transcript pane, transcript review screen, key handling |
+| `src/tui.rs` | Ratatui picker/recording UI, live-split checkbox, label-only transcript pane, right-side Speakers panel and identity editor, review screen, key handling |
 | `examples/asr_link_probe.rs` | Build/run gate for the combined native link |
 | `tests/live_pulse.rs` | Ignored live PulseAudio smoke test (raw chunk + finalized intervention + end-to-end `transcript.jsonl` + `native.log`) |
 | `tests/live_transcribe.rs` | Ignored real-model ASR check against `tests/fixtures/asr/` |
@@ -460,10 +481,13 @@ formats/rates, silence, and noise.
 - Live speaker labels are anonymous and local to each track (`S1..Sn`, capped at 64);
   Enrolled names are read from a snapshot of the STT-TTS store and never written back:
   there is no enrollment, no name learning, and no voice matching across sessions.
-  Identity is keyed by local label in `notes/<session>/speakers.json`, so a mixed cluster
-  can only carry one identity, auto entries keep the best-scoring auto match per label,
-  and manual corrections are edited in that JSON file after recording stops (no TUI
-  editor; live hand-edits during a recording are not supported). Transcription
+  Identity is keyed by local label in `notes/<session>/speakers.json` (manual) and
+  `speakers.auto.json` (automatic evidence), so a mixed cluster can only carry one
+  identity, automatic entries keep the best-scoring approved match per label, and manual
+  corrections are made in the Speakers panel during recording or in Review (no per-turn
+  override and no TUI enrollment). The panel lists labels detected from transcript lines,
+  automatic evidence, or manual entries, so with transcription off it stays empty until a
+  manual entry exists. Transcription
   requires live speaker splitting to be on. Mirrored sources (mic plus the output monitor
   it feeds) produce duplicate transcript lines. Overlapping speakers, very short
   interjections (<300 ms), same-speaker merging across a VAD gate close, and speaker

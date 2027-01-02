@@ -5,7 +5,7 @@ use crate::diarization::{
 use crate::native_log::{self, NATIVE_LOG_FILE, NativeLogGuard, StderrCaptureGuard};
 use crate::pulse::{Device, SampleSpec};
 use crate::session::{ChunkManifest, ManifestStore};
-use crate::speakers::{STORE_JSON, SpeakerStore, store_dir_from_env};
+use crate::speakers::{EnrolledProfile, STORE_JSON, SpeakerStore, store_dir_from_env};
 use crate::transcribe::ModelOverrides;
 use crate::transcript::{TranscriptShared, TranscriptSummary, TranscriptWorker, transcript_path};
 use crate::vad::{
@@ -227,6 +227,7 @@ pub struct Recorder {
   transcript: Option<TranscriptWorker>,
   transcript_shared: Option<Arc<TranscriptShared>>,
   transcript_summary: Option<TranscriptSummary>,
+  enrolled_profiles: Vec<EnrolledProfile>,
 }
 
 impl Recorder {
@@ -326,6 +327,10 @@ impl Recorder {
       Some(embedder) => load_speaker_store(&options, embedder.dim(), &mut notes),
       None => None,
     };
+    let enrolled_profiles = speaker_store
+      .as_ref()
+      .map(|store| store.enrolled_profiles())
+      .unwrap_or_default();
     let model_dir = options
       .asr_model_dir
       .clone()
@@ -504,6 +509,7 @@ impl Recorder {
       transcript,
       transcript_shared,
       transcript_summary: None,
+      enrolled_profiles,
     })
   }
 
@@ -540,6 +546,13 @@ impl Recorder {
   /// carries its reason to the operator instead of dying in a field.
   pub fn notes(&self) -> &[String] {
     &self.notes
+  }
+
+  /// Lightweight descriptors of the confirmed enrolled profiles loaded for this
+  /// session, used by the TUI speaker editor (empty when names are off or the store
+  /// failed to load).
+  pub fn enrolled_profiles(&self) -> &[EnrolledProfile] {
+    &self.enrolled_profiles
   }
 
   /// True only while the transcript worker is actually able to produce lines: a worker

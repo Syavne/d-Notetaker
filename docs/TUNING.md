@@ -193,12 +193,16 @@ during this tuning pass; all comparisons used the same VAD gates and chunk bound
    corrected segments (2,814 of 2,909 clips, 26,613 s, 52 session-speaker cluster
    centroids): zero wrong top-1 labels at 98.1% coverage. The
    migrated-store centroid band remains worst self 0.9181 / best cross 0.6244, worst self
-   margin 0.3464, and synthetic tone/noise controls 0.11–0.14. Identity is persisted in
-   the mutable per-session `speakers.json` keyed by `(track_id, local_label)`; new
-   `transcript.jsonl` lines keep only the local `speaker` label, legacy embedded identity
-   fields remain readable as fallback, and manual sidecar entries are never overwritten by
-   auto updates. Hand-edits are for stopped sessions (including while Review is open); the
-   transcript worker owns the file during an active recording.
+   margin 0.3464, and synthetic tone/noise controls 0.11–0.14. Identity is split into two
+   per-session files keyed by `(track_id, local_label)`: `speakers.json` holds manual
+   overrides written by the TUI Speakers panel (live during recording or in Review), and
+   `speakers.auto.json` holds the transcript worker's automatic evidence (best approved
+   match plus top-5 candidates). Resolution precedence is manual > automatic > legacy
+   embedded fields > local label; new `transcript.jsonl` lines keep only the local
+   `speaker` label, legacy embedded identity fields remain readable as fallback, and both
+   history panes show labels only with identities listed in the right-side Speakers panel.
+   A manual override pauses automatic matching/evidence updates for that label until it is
+   cleared (restore auto), keeping the last automatic evidence frozen for that action.
 
 ## Results
 
@@ -310,7 +314,7 @@ yields exactly `S1/S2/S3`.
    output/stereo and mic tracks) to check channel-transfer and overlap effects.
 3. Consider per-turn identity overrides (keyed by intervention file/turn sequence) if
    mixed cluster labels still need correcting before clustering purity improves further;
-   the current sidecar is label-keyed and one label carries one identity.
+   the current speaker maps are label-keyed and one label carries one identity.
 4. Continue calibration per track/channel with manual confirmation: the 0.60 threshold and
    0.10 runner-up margin were calibrated on STT-TTS matched clips and validated on the
    migrated store, but native monitor/mic channels can still shift scores.
@@ -328,7 +332,8 @@ yields exactly `S1/S2/S3`.
   `threshold_id=0.60` trades some of that back (4.0 → 4.5 clusters, 53.0% → 51.4%
   boundary F1, uncertain 15% → 21.4%) to keep distinct voices separate.
 - Identity uses a rolling cluster centroid with `MATCH_THRESHOLD=0.60` and
-  `MATCH_MARGIN=0.10`; identity is mutable in `notes/<session>/speakers.json` and no longer
+  `MATCH_MARGIN=0.10`; identity is mutable in `notes/<session>/speakers.json` (manual
+  overrides) and `speakers.auto.json` (automatic evidence + candidates), and no longer
   embedded in new transcript lines.
 - Raw chunks and the mandatory safety backup path are unaffected by tuning.
 - Chunk 344 remains a clean 3-speaker (`S1/S2/S3`) regression check.

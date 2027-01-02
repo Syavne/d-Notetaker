@@ -1,7 +1,8 @@
 use crate::pulse::SampleSpec;
 use crate::recorder::TrackShared;
 use crate::session::{InterventionManifest, ManifestStore};
-use crate::speakers::{SpeakerMatch, SpeakerStore};
+use crate::speaker_map::SessionSpeakers;
+use crate::speakers::{SpeakerCandidate, SpeakerMatch, SpeakerStore};
 use crate::vad::{GateFrame, resample_frame_16k_mono};
 use crate::wav::WavChunkWriter;
 use anyhow::{Context, Result, anyhow, bail};
@@ -29,6 +30,8 @@ pub const MIN_NEW_SPEAKER_ISLANDS: usize = 2;
 pub const SINGLE_ISLAND_MINT_MS: u64 = 3000;
 pub const PENDING_MATCH_THRESHOLD: f32 = 0.45;
 pub const SHORT_ASSIGN_FLOOR: f32 = 0.05;
+/// Ranked enrolled-store candidates published with each turn for the speaker panel.
+pub const MAX_IDENTITY_CANDIDATES: usize = 5;
 
 pub fn default_model_path() -> PathBuf {
   std::env::var_os(MODEL_ENV)
@@ -361,6 +364,10 @@ pub struct FinalizedTurn {
   pub matched_id: Option<String>,
   pub matched_name: Option<String>,
   pub matched_score: Option<f32>,
+  /// Top enrolled-store candidates for this turn's local label (including rejected or
+  /// ambiguous matches), persisted by the transcript worker for the speaker panel.
+  #[serde(default)]
+  pub candidates: Vec<SpeakerCandidate>,
   /// Provenance: which intervention file this is on its track, which VAD segment it
   /// belongs to, the post-pad gap to the previous finalized turn on the same track, and
   /// why this line ended. See `SplitReason`.
@@ -512,17 +519,35 @@ impl LiveSplitter {
     self
   }
 
-  /// Best enrolled-profile match for one local label from the cluster's rolling
-  /// centroid. Runs on the diarizer thread, so the transcript worker never re-embeds or
-  /// re-compares.
-  fn matched_identity(&self, label: &str) -> Option<SpeakerMatch> {
-    let store = self.speaker_store.as_ref()?;
-    let cluster = self
-      .clusters
-      .iter()
-      .find(|cluster| cluster.label == label)?;
-    let centroid = cluster.centroid()?;
-    store.best_match(&[centroid])
+  /// True when the TUI wrote a manual override for this track/label: automatic
+  /// identification must stop attempting to match that label while the override exists.
+  fn manual_override_active(&self, label: &str) -> bool {
+    let Some(manifest) = self.manifest.as_ref() else {
+      return false;
+    };
+    SessionSpeakers::load_for_session(manifest.dir())
+      .map(|map| map.entry(&self.track_id, label).is_some())
+      .unwrap_or(false)
+  }
+
+  /// Enrolled-profile match and ranked candidates for one local label from the
+  /// cluster's rolling centroid. Runs on the diarizer thread, so the transcript worker
+  /// never re-embeds or re-compares. A manual override skips the attempt entirely so
+  /// manually mapped labels are not repeatedly matched against the enrolled store.
+  fn identity_evidence(&self, label: &str) -> (Option<SpeakerMatch>, Vec<SpeakerCandidate>) {
+    let Some(store) = self.speaker_store.as_ref() else {
+      return (None, Vec::new());
+    };
+    if self.manual_override_active(label) {
+      return (None, Vec::new());
+    }
+    let Some(cluster) = self.clusters.iter().find(|cluster| cluster.label == label) else {
+      return (None, Vec::new());
+    };
+    let Some(centroid) = cluster.centroid() else {
+      return (None, Vec::new());
+    };
+    store.match_and_candidates(std::slice::from_ref(&centroid), MAX_IDENTITY_CANDIDATES)
   }
 
   fn set_problem(&self, message: impl Into<String>) {
@@ -1147,7 +1172,7 @@ impl LiveSplitter {
     // path: a transcript worker attached to a real session must receive turns even
     // though only the dry-run path keeps `completed_turns`.
     if let Some(sink) = &self.turn_sink {
-      let identity = self.matched_identity(&label);
+      let (identity, candidates) = self.identity_evidence(&label);
       let event = FinalizedTurn {
         file: turn.file.clone(),
         path: turn.path.clone(),
@@ -1161,6 +1186,7 @@ impl LiveSplitter {
         matched_id: identity.as_ref().map(|matched| matched.profile_id.clone()),
         matched_name: identity.as_ref().and_then(|matched| matched.name.clone()),
         matched_score: identity.as_ref().map(|matched| matched.score),
+        candidates,
         turn_seq: turn.turn_seq,
         segment_seq: turn.segment_seq,
         gap_before_ms: turn.gap_before_ms,
@@ -2084,6 +2110,9 @@ mod tests {
       "stored prototype must match itself: {:?}",
       event.matched_score
     );
+    assert_eq!(event.candidates.len(), 1);
+    assert_eq!(event.candidates[0].profile_id, "spk_0001");
+    assert!(event.candidates[0].score > 0.99);
     assert!(shared.problem().is_none(), "{:?}", shared.problem());
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(store_dir).unwrap();
@@ -2205,6 +2234,72 @@ mod tests {
   }
 
   #[test]
+  fn manual_override_stops_identity_matching_for_that_label() {
+    let store_dir = temp_root("identity-manual-store");
+    let json = serde_json::json!({
+      "version": 1,
+      "next_id": 2,
+      "last_mint_ts": 0,
+      "speakers": { "spk_0001": { "name": "Ada Q", "status": "confirmed", "prototypes": 1 } }
+    });
+    fs::write(
+      store_dir.join(crate::speakers::STORE_JSON),
+      json.to_string(),
+    )
+    .unwrap();
+    let ids = crate::speakers::write_npy_ids(&["spk_0001"], 8, false);
+    let vectors = crate::speakers::write_npy_f4(&[vec![1.0, 0.0, 0.0]], 3, false);
+    crate::speakers::write_npz(
+      &store_dir.join(crate::speakers::PROTOTYPES_NPZ),
+      &ids,
+      &vectors,
+    )
+    .unwrap();
+    let store = Arc::new(crate::speakers::SpeakerStore::load(&store_dir, 3).expect("test store"));
+
+    let root = temp_root("identity-manual-turn");
+    let (manifest, track_id) = manifest_for(&root);
+    let manual_path = crate::speaker_map::session_speakers_path(manifest.dir());
+    crate::speaker_map::set_manual_identity(&manual_path, &track_id, "S1", None, Some("Efren"))
+      .unwrap();
+    let shared = Arc::new(TrackShared::new());
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    let mut splitter = LiveSplitter::new(
+      spec(),
+      20,
+      Arc::new(BucketEmbedder),
+      manifest,
+      0,
+      track_id.clone(),
+      shared.clone(),
+      test_config(),
+    )
+    .with_turn_sink(channel_sink(tx))
+    .with_speaker_store(store);
+    let mut index = 0u64;
+    push_run(&mut splitter, &mut index, 20, 0.6, true);
+    splitter.end_segment().unwrap();
+    let events: Vec<FinalizedTurn> = rx.try_iter().collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].speaker, "S1");
+    assert_eq!(events[0].matched_id, None, "manual override stops matching");
+    assert!(events[0].candidates.is_empty());
+    assert!(shared.problem().is_none(), "{:?}", shared.problem());
+
+    crate::speaker_map::clear_manual_identity(&manual_path, &track_id, "S1").unwrap();
+    push_run(&mut splitter, &mut index, 20, 0.6, true);
+    splitter.end_segment().unwrap();
+    let events: Vec<FinalizedTurn> = rx.try_iter().collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].speaker, "S1");
+    assert_eq!(events[0].matched_id.as_deref(), Some("spk_0001"));
+    assert_eq!(events[0].matched_name.as_deref(), Some("Ada Q"));
+    assert!(!events[0].candidates.is_empty());
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(store_dir).unwrap();
+  }
+
+  #[test]
   fn unmatched_cluster_publishes_no_identity() {
     let store_dir = temp_root("identity-miss");
     let json = serde_json::json!({
@@ -2256,6 +2351,13 @@ mod tests {
       "orthogonal voice stays a local label"
     );
     assert!(events[0].matched_score.is_none());
+    assert!(
+      events[0]
+        .candidates
+        .iter()
+        .any(|candidate| candidate.profile_id == "spk_0001"),
+      "candidates are published even when the policy rejects the match"
+    );
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(store_dir).unwrap();
   }

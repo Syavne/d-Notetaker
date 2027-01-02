@@ -13,7 +13,7 @@ use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
 use crate::transcribe::sha256_file;
@@ -74,6 +74,37 @@ pub struct SpeakerMatch {
 impl SpeakerMatch {
   pub fn label(&self) -> &str {
     self.name.as_deref().unwrap_or(&self.profile_id)
+  }
+}
+
+/// One ranked store candidate persisted in the session auto evidence and offered in the
+/// speaker panel editor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeakerCandidate {
+  pub profile_id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
+  pub score: f32,
+}
+
+impl SpeakerCandidate {
+  pub fn label(&self) -> &str {
+    self.name.as_deref().unwrap_or(&self.profile_id)
+  }
+}
+
+/// Lightweight enrolled-profile descriptor exposed to the TUI identity editor without
+/// cloning prototype vectors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrolledProfile {
+  pub id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
+}
+
+impl EnrolledProfile {
+  pub fn label(&self) -> &str {
+    self.name.as_deref().unwrap_or(&self.id)
   }
 }
 
@@ -271,6 +302,23 @@ impl SpeakerStore {
     })
   }
 
+  fn policy_match(
+    scored: &[(&SpeakerProfile, f32)],
+    threshold: f32,
+    margin: f32,
+  ) -> Option<SpeakerMatch> {
+    let (profile, score) = scored.first()?;
+    let runner_up = scored.get(1).map_or(0.0, |(_, score)| *score);
+    if !score.is_finite() || *score < threshold || *score - runner_up < margin {
+      return None;
+    }
+    Some(SpeakerMatch {
+      profile_id: profile.id.clone(),
+      name: profile.name.clone(),
+      score: *score,
+    })
+  }
+
   /// Best match at an explicit threshold and top-1/top-2 margin.
   pub fn best_match_with_policy(
     &self,
@@ -282,16 +330,63 @@ impl SpeakerStore {
       return None;
     }
     let scored = self.scores(prototypes);
-    let (profile, score) = scored.first()?;
-    let runner_up = scored.get(1).map_or(0.0, |(_, score)| *score);
-    if !score.is_finite() || *score < threshold || *score - runner_up < margin {
-      return None;
+    Self::policy_match(&scored, threshold, margin)
+  }
+
+  /// Top `limit` ranked candidates for a cluster centroid, including below-threshold or
+  /// ambiguous matches so the speaker panel can offer them for manual selection.
+  pub fn candidates(&self, prototypes: &[Vec<f32>], limit: usize) -> Vec<SpeakerCandidate> {
+    if prototypes.is_empty() || limit == 0 {
+      return Vec::new();
     }
-    Some(SpeakerMatch {
-      profile_id: profile.id.clone(),
-      name: profile.name.clone(),
-      score: *score,
-    })
+    self
+      .scores(prototypes)
+      .into_iter()
+      .filter(|(_, score)| score.is_finite())
+      .take(limit)
+      .map(|(profile, score)| SpeakerCandidate {
+        profile_id: profile.id.clone(),
+        name: profile.name.clone(),
+        score,
+      })
+      .collect()
+  }
+
+  /// Policy-approved match and top `limit` candidates from one cosine pass over the
+  /// store, so identity and panel evidence never recompute the same scores twice.
+  pub fn match_and_candidates(
+    &self,
+    prototypes: &[Vec<f32>],
+    limit: usize,
+  ) -> (Option<SpeakerMatch>, Vec<SpeakerCandidate>) {
+    if prototypes.is_empty() {
+      return (None, Vec::new());
+    }
+    let scored = self.scores(prototypes);
+    let matched = Self::policy_match(&scored, MATCH_THRESHOLD, MATCH_MARGIN);
+    let candidates = scored
+      .into_iter()
+      .filter(|(_, score)| score.is_finite())
+      .take(limit)
+      .map(|(profile, score)| SpeakerCandidate {
+        profile_id: profile.id.clone(),
+        name: profile.name.clone(),
+        score,
+      })
+      .collect();
+    (matched, candidates)
+  }
+
+  /// Confirmed enrolled profiles as lightweight descriptors for the TUI picker.
+  pub fn enrolled_profiles(&self) -> Vec<EnrolledProfile> {
+    self
+      .profiles
+      .iter()
+      .map(|profile| EnrolledProfile {
+        id: profile.id.clone(),
+        name: profile.name.clone(),
+      })
+      .collect()
   }
 }
 
@@ -860,6 +955,29 @@ mod tests {
       store.best_match(&[]).is_none(),
       "no prototypes means no match"
     );
+  }
+
+  #[test]
+  fn enrolled_profiles_are_exposed() {
+    let dir = temp_dir("enrolled-profiles");
+    synthetic_store(&dir, 1, 4, 4, 4);
+    let store = SpeakerStore::load(&dir, 4).expect("load store");
+    let profiles = store.enrolled_profiles();
+    assert_eq!(profiles.len(), store.profiles.len());
+    assert!(profiles.iter().all(|profile| !profile.id.is_empty()));
+    let query = vec![vec![1.0, 0.0, 0.0, 0.0]];
+    let candidates = store.candidates(&query, 2);
+    assert!(!candidates.is_empty());
+    assert!(candidates.len() <= 2);
+    assert!(
+      candidates
+        .iter()
+        .all(|candidate| candidate.score.is_finite())
+    );
+    let (matched, combined) = store.match_and_candidates(&query, 2);
+    assert_eq!(matched, store.best_match(&query));
+    assert_eq!(combined, candidates);
+    fs::remove_dir_all(dir).unwrap();
   }
 
   #[test]

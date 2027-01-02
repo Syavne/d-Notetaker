@@ -1,18 +1,23 @@
 use crate::pulse::{Device, Pulse, VIRTUAL_SINK_NAME, VirtualSink};
 use crate::recorder::{Recorder, RecorderOptions, TrackInfo, TrackState};
-use crate::speaker_map::SessionSpeakers;
+use crate::speaker_map::{
+  IdentitySource, SessionAutoSpeakers, SessionSpeakers, clear_manual_identity, load_session_maps,
+  resolve_identity, session_speakers_path, set_manual_identity,
+};
+use crate::speakers::{EnrolledProfile, SpeakerCandidate};
 use crate::transcript::{TranscriptEntry, read_transcript, transcript_path};
 use crate::vad::VadConfig;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 use signal_hook::SigId;
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,7 +42,9 @@ struct RecordingSnapshot {
   live_split: bool,
   transcript_available: bool,
   transcript: Vec<TranscriptEntry>,
-  speakers: SessionSpeakers,
+  manual_speakers: SessionSpeakers,
+  auto_speakers: SessionAutoSpeakers,
+  speakers_error: Option<String>,
   transcript_dropped: u64,
   transcript_problem: Option<String>,
   /// Audio bytes queued for the recogniser right now; rendered when non-zero.
@@ -54,12 +61,13 @@ struct ReviewState {
   session_dir: PathBuf,
   transcript_file: PathBuf,
   tracks: Vec<String>,
-  started_at: DateTime<Local>,
-  /// Parsed transcript lines kept for rebuilding review text when `speakers.json`
-  /// changes on disk while Review is open.
+  /// Parsed transcript lines used for speaker-panel labels and legacy identity fallback.
   entry_list: Vec<TranscriptEntry>,
-  /// Mutable session identity map loaded from `speakers.json`.
-  speakers: SessionSpeakers,
+  /// Manual overrides loaded from `speakers.json` (written by the speaker panel).
+  manual_speakers: SessionSpeakers,
+  /// Automatic evidence loaded from `speakers.auto.json` (written by the worker).
+  auto_speakers: SessionAutoSpeakers,
+  profiles: Vec<EnrolledProfile>,
   /// Start-time notes carried over from the session that just ended.
   notes: Vec<String>,
   lines: Vec<String>,
@@ -86,11 +94,13 @@ struct ReviewState {
 }
 
 impl ReviewState {
+  #[allow(clippy::too_many_arguments)]
   fn new(
     session_dir: PathBuf,
     started_at: DateTime<Local>,
     tracks: Vec<String>,
     notes: Vec<String>,
+    profiles: Vec<EnrolledProfile>,
     dropped: u64,
     problem: Option<String>,
     stop_message: String,
@@ -100,22 +110,17 @@ impl ReviewState {
       Ok(entries) => (entries, None),
       Err(error) => (Vec::new(), Some(format!("{error:#}"))),
     };
-    let (speakers, speakers_error) = match SessionSpeakers::load_for_session(&session_dir) {
-      Ok(speakers) => (speakers, None),
-      Err(error) => (
-        SessionSpeakers::default(),
-        Some(format!("speakers.json: {error:#}")),
-      ),
-    };
+    let (manual_speakers, auto_speakers, speakers_error) = load_session_maps(&session_dir);
     let count = entries.len();
-    let (lines, headers) = build_review_lines(&tracks, &entries, &started_at, &speakers);
+    let (lines, headers) = build_review_lines(&tracks, &entries, &started_at);
     Self {
       session_dir,
       transcript_file,
       tracks,
-      started_at,
       entry_list: entries,
-      speakers,
+      manual_speakers,
+      auto_speakers,
+      profiles,
       notes,
       lines,
       headers,
@@ -133,34 +138,13 @@ impl ReviewState {
     }
   }
 
-  /// Reloads `speakers.json` and rebuilds the review lines when a manual edit changes
-  /// the identity map. A corrupt file keeps the last good map and records the error; a
-  /// removed file falls back to legacy/local labels. The error clears once the file
-  /// loads again.
+  /// Reloads the manual and automatic identity maps; history lines only carry labels,
+  /// so identity changes affect the speaker panel without rewrapping the transcript.
   fn refresh_speakers(&mut self) {
-    let speakers = match SessionSpeakers::load_for_session(&self.session_dir) {
-      Ok(speakers) => {
-        self.speakers_error = None;
-        speakers
-      }
-      Err(error) => {
-        self.speakers_error = Some(format!("speakers.json: {error:#}"));
-        return;
-      }
-    };
-    if speakers == self.speakers {
-      return;
-    }
-    self.speakers = speakers;
-    let (lines, headers) = build_review_lines(
-      &self.tracks,
-      &self.entry_list,
-      &self.started_at,
-      &self.speakers,
-    );
-    self.lines = lines;
-    self.headers = headers;
-    self.width = 0;
+    let (manual_speakers, auto_speakers, speakers_error) = load_session_maps(&self.session_dir);
+    self.manual_speakers = manual_speakers;
+    self.auto_speakers = auto_speakers;
+    self.speakers_error = speakers_error;
   }
 
   /// Measures the pane: re-wraps only when the width changed (a terminal resize) and then
@@ -261,33 +245,26 @@ fn format_local_time(started_at: &DateTime<Local>, offset_ms: u64) -> String {
   when.format("%H:%M:%S").to_string()
 }
 
-/// Header parts for a turn: local time `14:05:09` and `01·Ada Q` (enrolled name when
-/// matched), kept separate so each part gets its own color.
+/// Header parts for a turn: local time `14:05:09` and immutable track-qualified label
+/// `01·S2`, kept separate so each part gets its own color. Names never appear in
+/// history rows; the Speakers panel is the identity legend.
 fn transcript_header_parts(
   entry: &TranscriptEntry,
   started_at: &DateTime<Local>,
-  speakers: &SessionSpeakers,
 ) -> (String, String) {
-  let name = speakers.resolve(
-    &entry.track_id,
-    &entry.speaker,
-    entry.speaker_id.as_deref(),
-    entry.speaker_name.as_deref(),
-  );
   (
     format_local_time(started_at, entry.start_ms),
-    format!("{}·{}", track_qualifier(&entry.track_id), name),
+    format!("{}·{}", track_qualifier(&entry.track_id), entry.speaker),
   )
 }
 
 /// Review lines grouped per track, in track order, each entry in session time order.
-/// Each entry is a header line (local time + speaker) followed by its transcript text.
+/// Each entry is a header line (local time + label) followed by its transcript text.
 /// `headers` carries the header parts for entries at the same line index.
 fn build_review_lines(
   tracks: &[String],
   entries: &[TranscriptEntry],
   started_at: &DateTime<Local>,
-  speakers: &SessionSpeakers,
 ) -> (Vec<String>, Vec<Option<(String, String)>>) {
   let mut lines = Vec::new();
   let mut headers = Vec::new();
@@ -296,7 +273,7 @@ fn build_review_lines(
     headers.push(None);
     let mut shown = 0usize;
     for entry in entries.iter().filter(|entry| &entry.track_id == track) {
-      let (time, label) = transcript_header_parts(entry, started_at, speakers);
+      let (time, label) = transcript_header_parts(entry, started_at);
       lines.push(format!("{time} {label}"));
       headers.push(Some((time, label)));
       lines.push(entry.text.clone());
@@ -309,6 +286,131 @@ fn build_review_lines(
     }
   }
   (lines, headers)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SpeakerPanelRow {
+  track_id: String,
+  label: String,
+  display_name: String,
+  source: IdentitySource,
+  score: Option<f32>,
+  candidates: Vec<SpeakerCandidate>,
+}
+
+fn speaker_label_order(label: &str) -> (u8, u64, &str) {
+  if let Some(number) = label.strip_prefix('S')
+    && let Ok(index) = number.parse::<u64>()
+  {
+    return (0, index, label);
+  }
+  if label == "U" {
+    return (1, 0, label);
+  }
+  (2, 0, label)
+}
+
+fn build_speaker_panel_rows(
+  tracks: &[String],
+  entries: &[TranscriptEntry],
+  manual: &SessionSpeakers,
+  auto: &SessionAutoSpeakers,
+) -> Vec<SpeakerPanelRow> {
+  let mut track_ids: Vec<String> = Vec::new();
+  let mut seen_tracks: BTreeSet<String> = BTreeSet::new();
+  for track in tracks {
+    if seen_tracks.insert(track.clone()) {
+      track_ids.push(track.clone());
+    }
+  }
+  let mut extras: BTreeSet<String> = BTreeSet::new();
+  for entry in entries {
+    if !seen_tracks.contains(&entry.track_id) {
+      extras.insert(entry.track_id.clone());
+    }
+  }
+  for track in manual.tracks.keys().chain(auto.tracks.keys()) {
+    if !seen_tracks.contains(track) {
+      extras.insert(track.clone());
+    }
+  }
+  track_ids.extend(extras);
+
+  let mut rows = Vec::new();
+  for track_id in track_ids {
+    let mut labels: BTreeSet<String> = BTreeSet::new();
+    for entry in entries.iter().filter(|entry| entry.track_id == track_id) {
+      labels.insert(entry.speaker.clone());
+    }
+    if let Some(labels_map) = manual.tracks.get(&track_id) {
+      labels.extend(labels_map.keys().cloned());
+    }
+    if let Some(labels_map) = auto.tracks.get(&track_id) {
+      labels.extend(labels_map.keys().cloned());
+    }
+    let mut labels: Vec<String> = labels.into_iter().collect();
+    labels.sort_by(|a, b| speaker_label_order(a).cmp(&speaker_label_order(b)));
+    for label in labels {
+      let mut legacy_id: Option<String> = None;
+      let mut legacy_name: Option<String> = None;
+      for entry in entries
+        .iter()
+        .filter(|entry| entry.track_id == track_id && entry.speaker == label)
+      {
+        if entry
+          .speaker_id
+          .as_deref()
+          .is_some_and(|value| !value.trim().is_empty())
+        {
+          legacy_id = entry.speaker_id.clone();
+        }
+        if entry
+          .speaker_name
+          .as_deref()
+          .is_some_and(|value| !value.trim().is_empty())
+        {
+          legacy_name = entry.speaker_name.clone();
+        }
+      }
+      let (display_name, source, score, candidates) = {
+        let resolved = resolve_identity(
+          manual.entry(&track_id, &label),
+          auto.entry(&track_id, &label),
+          &label,
+          legacy_id.as_deref(),
+          legacy_name.as_deref(),
+        );
+        (
+          resolved.display_name.to_string(),
+          resolved.source,
+          resolved.score,
+          resolved.candidates.to_vec(),
+        )
+      };
+      rows.push(SpeakerPanelRow {
+        track_id: track_id.clone(),
+        label,
+        display_name,
+        source,
+        score,
+        candidates,
+      });
+    }
+  }
+  rows
+}
+
+fn speaker_row_text(row: &SpeakerPanelRow) -> String {
+  let label = format!("{}·{}", track_qualifier(&row.track_id), row.label);
+  match row.source {
+    IdentitySource::Manual => format!("{label}  {}  [manual]", row.display_name),
+    IdentitySource::Auto => match row.score {
+      Some(score) => format!("{label}  {}  [auto {score:.2}]", row.display_name),
+      None => format!("{label}  {}  [auto]", row.display_name),
+    },
+    IdentitySource::Legacy => format!("{label}  {}  [legacy]", row.display_name),
+    IdentitySource::Local => format!("{label}  unmatched"),
+  }
 }
 
 /// Greedy word wrap of one line into display rows no wider than `width`.
@@ -431,8 +533,429 @@ fn push_wrapped_styled(lines: &mut Vec<Line<'static>>, text: &str, width: usize,
 struct LiveTranscriptCache {
   width: usize,
   entries: Vec<TranscriptEntry>,
-  speakers: SessionSpeakers,
   rows: Vec<Line<'static>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ProfileChoice {
+  id: String,
+  name: Option<String>,
+  score: Option<f32>,
+}
+
+impl ProfileChoice {
+  fn label(&self) -> &str {
+    self
+      .name
+      .as_deref()
+      .filter(|name| !name.trim().is_empty())
+      .unwrap_or(&self.id)
+  }
+
+  fn text(&self) -> String {
+    match self.score {
+      Some(score) => format!("{}  {:.2}", self.label(), score),
+      None => self.label().to_string(),
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum SpeakerEditMode {
+  Choose,
+  Manual { input: String, cursor: usize },
+}
+
+enum EditorAction {
+  Profile { id: String, name: Option<String> },
+  ManualName(String),
+  RestoreAuto,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SpeakerEditState {
+  session_dir: PathBuf,
+  track_id: String,
+  label: String,
+  choices: Vec<ProfileChoice>,
+  selected: usize,
+  mode: SpeakerEditMode,
+  error: Option<String>,
+  has_manual: bool,
+  prefill_name: String,
+}
+
+impl SpeakerEditState {
+  fn move_choice(&mut self, delta: isize) {
+    let last = self.choices.len() as isize;
+    let next = (self.selected as isize + delta).clamp(0, last) as usize;
+    self.selected = next;
+    self.error = None;
+  }
+
+  fn switch_to_manual(&mut self) {
+    if matches!(self.mode, SpeakerEditMode::Manual { .. }) {
+      return;
+    }
+    let input = self.prefill_name.clone();
+    let cursor = input.chars().count();
+    self.mode = SpeakerEditMode::Manual { input, cursor };
+    self.error = None;
+  }
+
+  fn switch_to_choose(&mut self) {
+    self.mode = SpeakerEditMode::Choose;
+    self.error = None;
+  }
+}
+
+fn build_profile_choices(
+  profiles: &[EnrolledProfile],
+  candidates: &[SpeakerCandidate],
+) -> Vec<ProfileChoice> {
+  let mut choices = Vec::new();
+  let mut seen: BTreeSet<String> = BTreeSet::new();
+  for candidate in candidates {
+    if candidate.score.is_finite() && seen.insert(candidate.profile_id.clone()) {
+      choices.push(ProfileChoice {
+        id: candidate.profile_id.clone(),
+        name: candidate.name.clone(),
+        score: Some(candidate.score),
+      });
+    }
+  }
+  let mut rest: Vec<&EnrolledProfile> = profiles
+    .iter()
+    .filter(|profile| !seen.contains(&profile.id))
+    .collect();
+  rest.sort_by(|a, b| {
+    a.label()
+      .to_lowercase()
+      .cmp(&b.label().to_lowercase())
+      .then_with(|| a.id.cmp(&b.id))
+  });
+  for profile in rest {
+    choices.push(ProfileChoice {
+      id: profile.id.clone(),
+      name: profile.name.clone(),
+      score: None,
+    });
+  }
+  choices
+}
+
+#[derive(Debug)]
+struct SpeakerPanelState {
+  selected_key: Option<(String, String)>,
+  focused: bool,
+  /// Whether the last rendered layout showed the side panel (width >= 64). Defaults to
+  /// true so non-rendered unit states still allow panel navigation until the first
+  /// render establishes the real terminal width.
+  visible: bool,
+  scroll: usize,
+  edit: Option<SpeakerEditState>,
+}
+
+impl Default for SpeakerPanelState {
+  fn default() -> Self {
+    Self {
+      selected_key: None,
+      focused: false,
+      visible: true,
+      scroll: 0,
+      edit: None,
+    }
+  }
+}
+
+impl SpeakerPanelState {
+  fn sync_selection(&mut self, rows: &[SpeakerPanelRow]) -> Option<usize> {
+    if rows.is_empty() {
+      self.selected_key = None;
+      return None;
+    }
+    if let Some((track_id, label)) = &self.selected_key
+      && let Some(index) = rows
+        .iter()
+        .position(|row| &row.track_id == track_id && &row.label == label)
+    {
+      return Some(index);
+    }
+    self.selected_key = Some((rows[0].track_id.clone(), rows[0].label.clone()));
+    Some(0)
+  }
+
+  fn move_selection(&mut self, rows: &[SpeakerPanelRow], delta: isize) {
+    if rows.is_empty() {
+      return;
+    }
+    let current = self.sync_selection(rows).unwrap_or(0) as isize;
+    let last = rows.len().saturating_sub(1) as isize;
+    let next = (current + delta).clamp(0, last) as usize;
+    self.selected_key = Some((rows[next].track_id.clone(), rows[next].label.clone()));
+  }
+
+  fn ensure_visible(&mut self, selected: Option<usize>, row_count: usize, height: usize) {
+    let height = height.max(1);
+    let max_scroll = row_count.saturating_sub(height);
+    if let Some(selected) = selected {
+      if selected < self.scroll {
+        self.scroll = selected;
+      } else if selected >= self.scroll + height {
+        self.scroll = selected + 1 - height;
+      }
+    }
+    self.scroll = self.scroll.min(max_scroll);
+  }
+}
+
+struct SpeakerPanelContext {
+  session_dir: PathBuf,
+  tracks: Vec<String>,
+  entries: Vec<TranscriptEntry>,
+  manual: SessionSpeakers,
+  auto: SessionAutoSpeakers,
+  profiles: Vec<EnrolledProfile>,
+}
+
+fn split_workspace(area: Rect) -> (Rect, Option<Rect>) {
+  if area.width < 64 {
+    return (area, None);
+  }
+  let base_width = (area.width / 3)
+    .clamp(26, 38)
+    .min(area.width.saturating_sub(24));
+  // One third wider than the original 26-38 col panel, keeping the 24-col transcript floor.
+  let panel_width = (base_width + base_width / 3).min(area.width.saturating_sub(24));
+  if panel_width < 20 {
+    return (area, None);
+  }
+  let [left, right] =
+    Layout::horizontal([Constraint::Min(24), Constraint::Length(panel_width)]).areas(area);
+  (left, Some(right))
+}
+
+fn byte_index(input: &str, char_index: usize) -> usize {
+  input
+    .char_indices()
+    .nth(char_index)
+    .map_or(input.len(), |(index, _)| index)
+}
+
+fn edit_text_input(input: &mut String, cursor: &mut usize, key: &KeyEvent) -> bool {
+  let char_count = input.chars().count();
+  match key.code {
+    KeyCode::Char(character)
+      if !key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT) =>
+    {
+      let at = byte_index(input, *cursor);
+      input.insert(at, character);
+      *cursor = (*cursor + 1).min(char_count + 1);
+      true
+    }
+    KeyCode::Backspace => {
+      if *cursor > 0 {
+        let from = byte_index(input, *cursor - 1);
+        let to = byte_index(input, *cursor);
+        input.replace_range(from..to, "");
+        *cursor -= 1;
+      }
+      true
+    }
+    KeyCode::Delete => {
+      if *cursor < char_count {
+        let from = byte_index(input, *cursor);
+        let to = byte_index(input, *cursor + 1);
+        input.replace_range(from..to, "");
+      }
+      true
+    }
+    KeyCode::Left => {
+      *cursor = (*cursor).saturating_sub(1);
+      true
+    }
+    KeyCode::Right => {
+      *cursor = (*cursor + 1).min(char_count);
+      true
+    }
+    KeyCode::Home => {
+      *cursor = 0;
+      true
+    }
+    KeyCode::End => {
+      *cursor = char_count;
+      true
+    }
+    _ => false,
+  }
+}
+
+fn render_text_with_cursor(input: &str, cursor: usize) -> String {
+  let at = byte_index(input, cursor);
+  let mut text = String::with_capacity(input.len() + 1);
+  text.push_str(&input[..at]);
+  text.push('▏');
+  text.push_str(&input[at..]);
+  text
+}
+
+fn render_speaker_panel(
+  frame: &mut Frame,
+  area: Rect,
+  panel: &mut SpeakerPanelState,
+  rows: &[SpeakerPanelRow],
+  error: Option<&str>,
+) {
+  let inner_height = area.height.saturating_sub(2) as usize;
+  let error_rows = usize::from(error.is_some());
+  let list_height = inner_height.saturating_sub(error_rows).max(1);
+  let selected = panel.sync_selection(rows);
+  panel.ensure_visible(selected, rows.len(), list_height);
+  let mut lines: Vec<Line<'static>> = Vec::new();
+  if let Some(error) = error {
+    lines.push(Line::from(Span::styled(
+      format!("! {error}"),
+      Style::default().fg(Color::Red),
+    )));
+  }
+  if rows.is_empty() {
+    lines.push(Line::from(Span::styled(
+      "  (no labels yet)",
+      Style::default().fg(Color::DarkGray),
+    )));
+  }
+  for (index, row) in rows.iter().enumerate().skip(panel.scroll).take(list_height) {
+    let marker = if selected == Some(index) {
+      if panel.focused { "▶ " } else { "▸ " }
+    } else {
+      "  "
+    };
+    let style = if selected == Some(index) && panel.focused {
+      Style::default()
+        .bg(Color::Blue)
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD)
+    } else {
+      match row.source {
+        IdentitySource::Manual => Style::default().fg(Color::Cyan),
+        IdentitySource::Auto => Style::default().fg(Color::Green),
+        IdentitySource::Legacy => Style::default().fg(Color::Yellow),
+        IdentitySource::Local => Style::default().fg(Color::DarkGray),
+      }
+    };
+    lines.push(Line::from(Span::styled(
+      format!("{marker}{}", speaker_row_text(row)),
+      style,
+    )));
+  }
+  let title = if panel.focused {
+    "Speakers (focus)"
+  } else {
+    "Speakers"
+  };
+  frame.render_widget(
+    Paragraph::new(lines).block(Block::bordered().title(title)),
+    area,
+  );
+}
+
+fn render_speaker_editor(frame: &mut Frame, area: Rect, edit: &SpeakerEditState) {
+  let width = area
+    .width
+    .saturating_sub(4)
+    .clamp(32, 72)
+    .min(area.width.saturating_sub(2))
+    .max(1);
+  let height = area
+    .height
+    .saturating_sub(2)
+    .clamp(8, 18)
+    .min(area.height)
+    .max(1);
+  let popup = Rect {
+    x: area.x + area.width.saturating_sub(width) / 2,
+    y: area.y + area.height.saturating_sub(height) / 2,
+    width,
+    height,
+  };
+  frame.render_widget(Clear, popup);
+  let inner_height = height.saturating_sub(2) as usize;
+  let title = format!(
+    "Identity — {}·{}",
+    track_qualifier(&edit.track_id),
+    edit.label
+  );
+  let mut lines: Vec<Line<'static>> = Vec::new();
+  match &edit.mode {
+    SpeakerEditMode::Choose => {
+      let list_height = inner_height.saturating_sub(2).max(1);
+      let total = edit.choices.len() + 1;
+      let start = edit.selected.saturating_sub(list_height.saturating_sub(1));
+      for index in start..(start + list_height).min(total) {
+        let selected = index == edit.selected;
+        let marker = if selected { "▶ " } else { "  " };
+        let (text, base_style) = if let Some(choice) = edit.choices.get(index) {
+          (
+            format!("{marker}{}", choice.text()),
+            if choice.score.is_some() {
+              Style::default().fg(Color::Green)
+            } else {
+              Style::default()
+            },
+          )
+        } else {
+          (
+            format!("{marker}✎ Type a name…"),
+            Style::default().fg(Color::Cyan),
+          )
+        };
+        let style = if selected {
+          Style::default()
+            .bg(Color::Blue)
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD)
+        } else {
+          base_style
+        };
+        lines.push(Line::from(Span::styled(text, style)));
+      }
+      if let Some(error) = &edit.error {
+        lines.push(Line::from(Span::styled(
+          format!("! {error}"),
+          Style::default().fg(Color::Red),
+        )));
+      }
+      lines.push(Line::from(Span::styled(
+        "↑/↓ select · Enter choose · m type a name · r restore auto · Esc cancel",
+        Style::default().fg(Color::DarkGray),
+      )));
+    }
+    SpeakerEditMode::Manual { input, cursor } => {
+      lines.push(Line::from(Span::styled(
+        "Manual name:",
+        Style::default().fg(Color::DarkGray),
+      )));
+      lines.push(Line::from(Span::styled(
+        render_text_with_cursor(input, *cursor),
+        Style::default().fg(Color::Cyan),
+      )));
+      if let Some(error) = &edit.error {
+        lines.push(Line::from(Span::styled(
+          format!("! {error}"),
+          Style::default().fg(Color::Red),
+        )));
+      }
+      lines.push(Line::from(Span::styled(
+        "Enter save · Esc back",
+        Style::default().fg(Color::DarkGray),
+      )));
+    }
+  }
+  frame.render_widget(
+    Paragraph::new(lines).block(Block::bordered().title(title)),
+    popup,
+  );
 }
 
 /// Keyboard scroll state for the live recording transcript pane. It scrolls by display
@@ -572,6 +1095,7 @@ pub struct App {
   live_split_unavailable: bool,
   live_transcript: LiveTranscriptScroll,
   live_transcript_cache: LiveTranscriptCache,
+  speaker_panel: SpeakerPanelState,
   mode: Mode,
   message: Option<String>,
   notes_root: PathBuf,
@@ -612,6 +1136,7 @@ impl App {
       live_split_unavailable: false,
       live_transcript: LiveTranscriptScroll::default(),
       live_transcript_cache: LiveTranscriptCache::default(),
+      speaker_panel: SpeakerPanelState::default(),
       mode: Mode::Picker,
       message: None,
       notes_root,
@@ -737,6 +1262,7 @@ impl App {
         self.message = recorder.warning().map(str::to_string);
         self.live_transcript = LiveTranscriptScroll::default();
         self.live_transcript_cache = LiveTranscriptCache::default();
+        self.speaker_panel = SpeakerPanelState::default();
         self.mode = Mode::Recording(recorder);
       }
       Err(error) => {
@@ -761,6 +1287,7 @@ impl App {
       .collect();
     let transcription_on = recorder.transcription_enabled();
     let notes: Vec<String> = recorder.notes().to_vec();
+    let profiles = recorder.enrolled_profiles().to_vec();
     let mut message = match recorder.stop() {
       Ok(()) => format!("Recording saved to {}", session_dir.display()),
       Err(error) => format!("Stopped with errors ({}): {error:#}", session_dir.display()),
@@ -778,11 +1305,14 @@ impl App {
       ),
     };
     self.message = Some(message.clone());
+    self.speaker_panel.focused = false;
+    self.speaker_panel.edit = None;
     self.mode = Mode::Review(ReviewState::new(
       session_dir,
       started_at,
       tracks,
       notes,
+      profiles,
       dropped,
       problem,
       message,
@@ -803,15 +1333,187 @@ impl App {
     if let Mode::Review(state) = &self.mode {
       self.message = Some(state.stop_message.clone());
     }
+    self.speaker_panel.focused = false;
+    self.speaker_panel.edit = None;
     self.mode = Mode::Picker;
   }
 
+  fn speaker_context(&self) -> Option<SpeakerPanelContext> {
+    match &self.mode {
+      Mode::Recording(recorder) => {
+        let session_dir = recorder.session_dir().to_path_buf();
+        let (manual, auto, _) = load_session_maps(&session_dir);
+        Some(SpeakerPanelContext {
+          session_dir,
+          tracks: recorder
+            .tracks()
+            .iter()
+            .map(|track| track.id.clone())
+            .collect(),
+          entries: recorder
+            .transcript_shared()
+            .map(|shared| shared.snapshot())
+            .unwrap_or_default(),
+          manual,
+          auto,
+          profiles: recorder.enrolled_profiles().to_vec(),
+        })
+      }
+      Mode::Review(state) => {
+        let (manual, auto, _) = load_session_maps(&state.session_dir);
+        Some(SpeakerPanelContext {
+          session_dir: state.session_dir.clone(),
+          tracks: state.tracks.clone(),
+          entries: state.entry_list.clone(),
+          manual,
+          auto,
+          profiles: state.profiles.clone(),
+        })
+      }
+      Mode::Picker => None,
+    }
+  }
+
+  fn speaker_rows(&self) -> Option<Vec<SpeakerPanelRow>> {
+    let context = self.speaker_context()?;
+    Some(build_speaker_panel_rows(
+      &context.tracks,
+      &context.entries,
+      &context.manual,
+      &context.auto,
+    ))
+  }
+
+  fn move_speaker_selection(&mut self, delta: isize) {
+    let Some(rows) = self.speaker_rows() else {
+      return;
+    };
+    self.speaker_panel.move_selection(&rows, delta);
+  }
+
+  fn open_speaker_editor(&mut self) {
+    let Some(context) = self.speaker_context() else {
+      return;
+    };
+    let rows = build_speaker_panel_rows(
+      &context.tracks,
+      &context.entries,
+      &context.manual,
+      &context.auto,
+    );
+    let Some(index) = self.speaker_panel.sync_selection(&rows) else {
+      self.message = Some("No speaker labels detected yet".to_string());
+      return;
+    };
+    let row = rows[index].clone();
+    let manual_entry = context.manual.entry(&row.track_id, &row.label);
+    let has_manual = manual_entry.is_some();
+    let prefill_name = manual_entry
+      .and_then(|entry| entry.speaker_name.clone())
+      .unwrap_or_default();
+    let choices = build_profile_choices(&context.profiles, &row.candidates);
+    self.speaker_panel.focused = true;
+    self.speaker_panel.edit = Some(SpeakerEditState {
+      session_dir: context.session_dir,
+      track_id: row.track_id,
+      label: row.label,
+      choices,
+      selected: 0,
+      mode: SpeakerEditMode::Choose,
+      error: None,
+      has_manual,
+      prefill_name,
+    });
+  }
+
+  fn handle_editor_key(&mut self, key: KeyEvent) {
+    let mut close = false;
+    if let Some(edit) = self.speaker_panel.edit.as_mut() {
+      let mut action: Option<EditorAction> = None;
+      if matches!(&edit.mode, SpeakerEditMode::Choose) {
+        match key.code {
+          KeyCode::Up => edit.move_choice(-1),
+          KeyCode::Down => edit.move_choice(1),
+          KeyCode::PageUp => edit.move_choice(-5),
+          KeyCode::PageDown => edit.move_choice(5),
+          KeyCode::Char('m') => edit.switch_to_manual(),
+          KeyCode::Char('r') => {
+            if edit.has_manual {
+              action = Some(EditorAction::RestoreAuto);
+            } else {
+              edit.error = Some("No manual override to restore".to_string());
+            }
+          }
+          KeyCode::Enter => {
+            if edit.selected == edit.choices.len() {
+              edit.switch_to_manual();
+            } else if let Some(choice) = edit.choices.get(edit.selected).cloned() {
+              action = Some(EditorAction::Profile {
+                id: choice.id,
+                name: choice.name,
+              });
+            }
+          }
+          KeyCode::Esc => close = true,
+          _ => {}
+        }
+      } else if let SpeakerEditMode::Manual { input, cursor } = &mut edit.mode {
+        match key.code {
+          KeyCode::Enter => {
+            let name = input.trim().to_string();
+            if name.is_empty() {
+              edit.error = Some("Name cannot be empty".to_string());
+            } else {
+              action = Some(EditorAction::ManualName(name));
+            }
+          }
+          KeyCode::Esc => edit.switch_to_choose(),
+          _ => {
+            if edit_text_input(input, cursor, &key) {
+              edit.error = None;
+            }
+          }
+        }
+      }
+      if let Some(action) = action {
+        let path = session_speakers_path(&edit.session_dir);
+        let result = match action {
+          EditorAction::Profile { id, name } => set_manual_identity(
+            &path,
+            &edit.track_id,
+            &edit.label,
+            Some(&id),
+            name.as_deref(),
+          ),
+          EditorAction::ManualName(name) => {
+            set_manual_identity(&path, &edit.track_id, &edit.label, None, Some(&name))
+          }
+          EditorAction::RestoreAuto => clear_manual_identity(&path, &edit.track_id, &edit.label),
+        };
+        match result {
+          Ok(_) => close = true,
+          Err(error) => edit.error = Some(format!("{error:#}")),
+        }
+      }
+    }
+    if close {
+      self.speaker_panel.edit = None;
+      if let Mode::Review(state) = &mut self.mode {
+        state.refresh_speakers();
+      }
+    }
+  }
+
   fn handle_key(&mut self, key: KeyEvent) -> Result<()> {
-    if key.kind != KeyEventKind::Press {
+    if key.kind == KeyEventKind::Release {
       return Ok(());
     }
     let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
       && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'));
+    if self.speaker_panel.edit.is_some() && !ctrl_c {
+      self.handle_editor_key(key);
+      return Ok(());
+    }
 
     if matches!(self.mode, Mode::Review(_)) {
       if ctrl_c || matches!(key.code, KeyCode::Char('q')) {
@@ -821,6 +1523,24 @@ impl App {
       }
       if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
         self.leave_review();
+        return Ok(());
+      }
+      if self.speaker_panel.visible && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+        self.speaker_panel.focused = !self.speaker_panel.focused;
+        return Ok(());
+      }
+      if self.speaker_panel.visible && matches!(key.code, KeyCode::Char('e')) {
+        self.open_speaker_editor();
+        return Ok(());
+      }
+      if self.speaker_panel.visible && self.speaker_panel.focused {
+        match key.code {
+          KeyCode::Up => self.move_speaker_selection(-1),
+          KeyCode::Down => self.move_speaker_selection(1),
+          KeyCode::PageUp => self.move_speaker_selection(-5),
+          KeyCode::PageDown => self.move_speaker_selection(5),
+          _ => {}
+        }
         return Ok(());
       }
       if let Mode::Review(state) = &mut self.mode {
@@ -846,6 +1566,19 @@ impl App {
         } else if matches!(key.code, KeyCode::Char('s') | KeyCode::Enter) {
           // Stop, then review the transcript of the session that just ended.
           self.stop_recording();
+        } else if self.speaker_panel.visible && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+        {
+          self.speaker_panel.focused = !self.speaker_panel.focused;
+        } else if self.speaker_panel.visible && matches!(key.code, KeyCode::Char('e')) {
+          self.open_speaker_editor();
+        } else if self.speaker_panel.visible && self.speaker_panel.focused {
+          match key.code {
+            KeyCode::Up => self.move_speaker_selection(-1),
+            KeyCode::Down => self.move_speaker_selection(1),
+            KeyCode::PageUp => self.move_speaker_selection(-5),
+            KeyCode::PageDown => self.move_speaker_selection(5),
+            _ => {}
+          }
         } else {
           match key.code {
             KeyCode::Up => self.live_transcript.scroll_line(-1),
@@ -1120,10 +1853,15 @@ impl App {
     if lines.is_empty() {
       lines.push(Line::from("No active tracks"));
     }
+    let (left_area, panel_area) = split_workspace(main_area);
+    self.speaker_panel.visible = panel_area.is_some();
+    if !self.speaker_panel.visible {
+      self.speaker_panel.focused = false;
+    }
     let tracks_height =
-      (snapshot.tracks.len() as u16 + 2).clamp(4, main_area.height.saturating_sub(4).max(4));
+      (snapshot.tracks.len() as u16 + 2).clamp(4, left_area.height.saturating_sub(4).max(4));
     let [tracks_area, transcript_area] =
-      Layout::vertical([Constraint::Length(tracks_height), Constraint::Min(3)]).areas(main_area);
+      Layout::vertical([Constraint::Length(tracks_height), Constraint::Min(3)]).areas(left_area);
     frame.render_widget(
       Paragraph::new(lines).block(Block::bordered().title("Tracks (locked)")),
       tracks_area,
@@ -1165,21 +1903,28 @@ impl App {
         Style::default().fg(Color::DarkGray),
       );
     }
+    if panel_area.is_none()
+      && let Some(error) = snapshot.speakers_error.as_deref()
+    {
+      push_wrapped_styled(
+        &mut status_lines,
+        &format!("! speaker maps: {error}"),
+        transcript_width,
+        Style::default().fg(Color::Red),
+      );
+    }
     if self.live_transcript_cache.width != transcript_width
       || self.live_transcript_cache.entries != snapshot.transcript
-      || self.live_transcript_cache.speakers != snapshot.speakers
     {
       let mut rows: Vec<Line<'static>> = Vec::new();
       for entry in &snapshot.transcript {
-        let (time, label) =
-          transcript_header_parts(entry, &snapshot.started_at, &snapshot.speakers);
+        let (time, label) = transcript_header_parts(entry, &snapshot.started_at);
         rows.extend(wrap_header_line(&time, &label, transcript_width));
         push_wrapped_styled(&mut rows, &entry.text, transcript_width, Style::default());
       }
       self.live_transcript_cache = LiveTranscriptCache {
         width: transcript_width,
         entries: snapshot.transcript.clone(),
-        speakers: snapshot.speakers.clone(),
         rows,
       };
     }
@@ -1205,17 +1950,47 @@ impl App {
       transcript_area,
     );
 
+    if let Some(panel_area) = panel_area {
+      let track_ids: Vec<String> = snapshot
+        .tracks
+        .iter()
+        .map(|track| track.id.clone())
+        .collect();
+      let panel_rows = build_speaker_panel_rows(
+        &track_ids,
+        &snapshot.transcript,
+        &snapshot.manual_speakers,
+        &snapshot.auto_speakers,
+      );
+      render_speaker_panel(
+        frame,
+        panel_area,
+        &mut self.speaker_panel,
+        &panel_rows,
+        snapshot.speakers_error.as_deref(),
+      );
+    }
+
     if let Some(message) = &self.message {
       frame.render_widget(
         Paragraph::new(message.clone()).style(Style::default().fg(Color::Yellow)),
         message_area,
       );
     }
+    let footer = if !self.speaker_panel.visible {
+      "↑/↓ PgUp/PgDn scroll   ·   s / Enter stop & review   ·   q stop & quit"
+    } else if self.speaker_panel.focused {
+      "↑/↓ select speaker   ·   e edit identity   ·   Tab transcript   ·   s stop & review   ·   q stop & quit"
+    } else {
+      "↑/↓ PgUp/PgDn scroll   ·   Tab speakers   ·   e edit speaker   ·   s / Enter stop & review   ·   q stop & quit"
+    };
     frame.render_widget(
-      Paragraph::new("↑/↓ PgUp/PgDn scroll   ·   s / Enter stop & review   ·   q stop & quit")
-        .style(Style::default().fg(Color::DarkGray)),
+      Paragraph::new(footer).style(Style::default().fg(Color::DarkGray)),
       footer_area,
     );
+    if let Some(edit) = &self.speaker_panel.edit {
+      render_speaker_editor(frame, frame.area(), edit);
+    }
   }
 
   fn render(&mut self, frame: &mut Frame) {
@@ -1228,7 +2003,7 @@ impl App {
       Mode::Recording(recorder) => {
         let shared = recorder.transcript_shared();
         let session_dir = recorder.session_dir().to_path_buf();
-        let speakers = SessionSpeakers::load_for_session(&session_dir).unwrap_or_default();
+        let (manual_speakers, auto_speakers, speakers_error) = load_session_maps(&session_dir);
         Some(RecordingSnapshot {
           elapsed: recorder.elapsed(),
           started_at: *recorder.started_at(),
@@ -1240,7 +2015,9 @@ impl App {
             .as_ref()
             .map(|shared| shared.snapshot())
             .unwrap_or_default(),
-          speakers,
+          manual_speakers,
+          auto_speakers,
+          speakers_error,
           transcript_dropped: shared.as_ref().map(|shared| shared.dropped()).unwrap_or(0),
           transcript_problem: shared.as_ref().and_then(|shared| shared.problem()),
           transcript_backlog_bytes: recorder.transcript_backlog_bytes(),
@@ -1277,11 +2054,16 @@ impl App {
     ])
     .areas(frame.area());
     let message = self.message.clone();
+    let (transcript_area, panel_area) = split_workspace(main_area);
+    self.speaker_panel.visible = panel_area.is_some();
+    if !self.speaker_panel.visible {
+      self.speaker_panel.focused = false;
+    }
     if let Mode::Review(state) = &mut self.mode {
       state.refresh_speakers();
       state.measure(
-        (main_area.width as usize).saturating_sub(2),
-        (main_area.height as usize).saturating_sub(2),
+        (transcript_area.width as usize).saturating_sub(2),
+        (transcript_area.height as usize).saturating_sub(2),
       );
       let header = Line::from(vec![
         Span::styled(
@@ -1330,7 +2112,22 @@ impl App {
       let paragraph = Paragraph::new(state.rows.clone())
         .block(Block::bordered().title("Transcript (per track)"))
         .scroll((state.scroll as u16, 0));
-      frame.render_widget(paragraph, main_area);
+      frame.render_widget(paragraph, transcript_area);
+      if let Some(panel_area) = panel_area {
+        let panel_rows = build_speaker_panel_rows(
+          &state.tracks,
+          &state.entry_list,
+          &state.manual_speakers,
+          &state.auto_speakers,
+        );
+        render_speaker_panel(
+          frame,
+          panel_area,
+          &mut self.speaker_panel,
+          &panel_rows,
+          state.speakers_error.as_deref(),
+        );
+      }
     }
     if let Some(message) = message {
       frame.render_widget(
@@ -1338,11 +2135,20 @@ impl App {
         message_area,
       );
     }
+    let footer = if !self.speaker_panel.visible {
+      "↑/↓ PgUp/PgDn scroll · Enter/Esc back · q quit"
+    } else if self.speaker_panel.focused {
+      "↑/↓ select speaker · e edit identity · Tab transcript · Enter/Esc back · q quit"
+    } else {
+      "↑/↓ PgUp/PgDn scroll · Tab speakers · e edit speaker · Enter/Esc back · q quit"
+    };
     frame.render_widget(
-      Paragraph::new("↑/↓ PgUp/PgDn scroll · Enter/Esc back to picker · q quit")
-        .style(Style::default().fg(Color::DarkGray)),
+      Paragraph::new(footer).style(Style::default().fg(Color::DarkGray)),
       footer_area,
     );
+    if let Some(edit) = &self.speaker_panel.edit {
+      render_speaker_editor(frame, frame.area(), edit);
+    }
   }
 
   fn run_session(&mut self, terminal: &mut DefaultTerminal, shutdown: &AtomicBool) -> Result<()> {
@@ -1639,6 +2445,7 @@ mod tests {
         "speaker names off: no speakers.json in speakers".to_string(),
         "transcript off: no parakeet-ultra-Q8_0.gguf model found".to_string(),
       ],
+      Vec::new(),
       0,
       None,
       "Recording saved".to_string(),
@@ -1659,86 +2466,219 @@ mod tests {
   }
 
   #[test]
-  fn review_resolves_names_from_session_speakers() {
-    let dir = transcript_dir("review-sidecar");
+  fn history_uses_immutable_speaker_labels() {
+    let dir = transcript_dir("history-labels");
     let entries = vec![
-      entry("01-mic", 0, "S1", None, "first"),
-      entry("02-out", 0, "S1", None, "second track"),
+      entry("01-mic", 0, "S2", Some("Legacy Ada"), "first"),
+      entry("02-out", 0, "S1", None, "second"),
     ];
     write_transcript(&dir, &entries);
-    let path = crate::speaker_map::session_speakers_path(&dir);
-    let mut map = SessionSpeakers::default();
-    map.tracks.entry("01-mic".to_string()).or_default().insert(
-      "S1".to_string(),
-      crate::speaker_map::SpeakerLabelEntry {
-        speaker_id: Some("spk_0001".to_string()),
-        speaker_name: Some("Efren".to_string()),
-        speaker_score: Some(0.9),
-        source: crate::speaker_map::SpeakerSource::Manual,
-      },
-    );
-    map.tracks.entry("02-out".to_string()).or_default().insert(
-      "S1".to_string(),
-      crate::speaker_map::SpeakerLabelEntry {
-        speaker_id: Some("spk_0002".to_string()),
-        speaker_name: Some("Octavio".to_string()),
-        speaker_score: None,
-        source: crate::speaker_map::SpeakerSource::Manual,
-      },
-    );
-    map.save_atomic(&path).expect("save sidecar");
+    let manual_path = crate::speaker_map::session_speakers_path(&dir);
+    set_manual_identity(&manual_path, "01-mic", "S2", None, Some("Efren")).unwrap();
 
     let mut state = ReviewState::new(
       dir.clone(),
       started_time(),
       vec!["01-mic".to_string(), "02-out".to_string()],
       Vec::new(),
+      Vec::new(),
+      0,
+      None,
+      "Recording saved".to_string(),
+    );
+    assert_eq!(state.lines[1], "14:05:09 01·S2");
+    assert_eq!(state.lines[4], "14:05:09 02·S1");
+    let (time, label) = transcript_header_parts(&entries[0], &started_time());
+    assert_eq!(time, "14:05:09");
+    assert_eq!(label, "01·S2");
+
+    set_manual_identity(&manual_path, "01-mic", "S2", None, Some("Efren (fixed)")).unwrap();
+    state.refresh_speakers();
+    assert_eq!(
+      state.lines[1], "14:05:09 01·S2",
+      "changing identity must never change history rows"
+    );
+    let rows = build_speaker_panel_rows(
+      &state.tracks,
+      &state.entry_list,
+      &state.manual_speakers,
+      &state.auto_speakers,
+    );
+    let row = rows
+      .iter()
+      .find(|row| row.track_id == "01-mic" && row.label == "S2")
+      .unwrap();
+    assert_eq!(row.display_name, "Efren (fixed)");
+    assert_eq!(row.source, IdentitySource::Manual);
+    let _ = std::fs::remove_dir_all(dir);
+  }
+
+  #[test]
+  fn review_panel_resolves_manual_auto_and_legacy() {
+    let dir = transcript_dir("review-panel");
+    let entries = vec![
+      entry("01-mic", 0, "S1", None, "first"),
+      entry("01-mic", 1_000, "S2", None, "second"),
+      entry("02-out", 0, "S2", Some("Legacy Ada"), "legacy"),
+    ];
+    write_transcript(&dir, &entries);
+    let manual_path = crate::speaker_map::session_speakers_path(&dir);
+    let auto_path = crate::speaker_map::session_auto_speakers_path(&dir);
+    set_manual_identity(
+      &manual_path,
+      "01-mic",
+      "S1",
+      Some("spk_0001"),
+      Some("Efren"),
+    )
+    .expect("manual override");
+    let candidates = vec![
+      crate::speakers::SpeakerCandidate {
+        profile_id: "spk_0002".to_string(),
+        name: Some("Octavio".to_string()),
+        score: 0.88,
+      },
+      crate::speakers::SpeakerCandidate {
+        profile_id: "spk_0001".to_string(),
+        name: Some("Efren".to_string()),
+        score: 0.75,
+      },
+    ];
+    crate::speaker_map::update_auto_evidence(
+      &auto_path,
+      "01-mic",
+      "S2",
+      crate::speaker_map::AutoEvidence {
+        speaker_id: Some("spk_0002"),
+        speaker_name: Some("Octavio"),
+        speaker_score: Some(0.88),
+        candidates: &candidates,
+      },
+    )
+    .expect("auto evidence");
+    let auto_saved = SessionAutoSpeakers::load(&auto_path).unwrap();
+    let manual_saved = SessionSpeakers::load(&manual_path).unwrap();
+    let profiles = vec![
+      EnrolledProfile {
+        id: "spk_0001".to_string(),
+        name: Some("Efren".to_string()),
+      },
+      EnrolledProfile {
+        id: "spk_0002".to_string(),
+        name: Some("Octavio".to_string()),
+      },
+    ];
+    let tracks = vec!["01-mic".to_string(), "02-out".to_string()];
+
+    let mut state = ReviewState::new(
+      dir.clone(),
+      started_time(),
+      tracks.clone(),
+      Vec::new(),
+      profiles.clone(),
       0,
       None,
       "Recording saved".to_string(),
     );
     assert!(state.read_error.is_none(), "{:?}", state.read_error);
     assert!(state.speakers_error.is_none(), "{:?}", state.speakers_error);
-    assert_eq!(state.lines[1], "14:05:09 01·Efren");
-    assert_eq!(state.lines[4], "14:05:09 02·Octavio");
+    assert_eq!(state.lines[1], "14:05:09 01·S1");
+    assert_eq!(state.lines[3], "14:05:10 01·S2");
+    let rows = build_speaker_panel_rows(
+      &state.tracks,
+      &state.entry_list,
+      &state.manual_speakers,
+      &state.auto_speakers,
+    );
+    let manual = rows
+      .iter()
+      .find(|row| row.track_id == "01-mic" && row.label == "S1")
+      .unwrap();
+    assert_eq!(manual.display_name, "Efren");
+    assert_eq!(manual.source, IdentitySource::Manual);
+    assert!(manual.candidates.is_empty());
+    let auto = rows
+      .iter()
+      .find(|row| row.track_id == "01-mic" && row.label == "S2")
+      .unwrap();
+    assert_eq!(auto.display_name, "Octavio");
+    assert_eq!(auto.source, IdentitySource::Auto);
+    assert_eq!(auto.score, Some(0.88));
+    assert_eq!(auto.candidates, candidates);
+    let legacy = rows
+      .iter()
+      .find(|row| row.track_id == "02-out" && row.label == "S2")
+      .unwrap();
+    assert_eq!(legacy.display_name, "Legacy Ada");
+    assert_eq!(legacy.source, IdentitySource::Legacy);
+    assert_eq!(speaker_row_text(manual), "01·S1  Efren  [manual]");
+    assert_eq!(speaker_row_text(auto), "01·S2  Octavio  [auto 0.88]");
+    assert_eq!(speaker_row_text(legacy), "02·S2  Legacy Ada  [legacy]");
 
-    // Editing the sidecar while review is open updates names without touching transcript.
-    map
-      .tracks
-      .get_mut("01-mic")
-      .unwrap()
-      .get_mut("S1")
-      .unwrap()
-      .speaker_name = Some("Efren (fixed)".to_string());
-    map.save_atomic(&path).expect("save edited sidecar");
+    set_manual_identity(
+      &manual_path,
+      "01-mic",
+      "S1",
+      Some("spk_0001"),
+      Some("Efren (fixed)"),
+    )
+    .expect("edit manual while review open");
     state.refresh_speakers();
-    assert_eq!(state.lines[1], "14:05:09 01·Efren (fixed)");
+    assert_eq!(state.lines[1], "14:05:09 01·S1");
+    let rows = build_speaker_panel_rows(
+      &state.tracks,
+      &state.entry_list,
+      &state.manual_speakers,
+      &state.auto_speakers,
+    );
+    assert_eq!(
+      rows
+        .iter()
+        .find(|row| row.track_id == "01-mic" && row.label == "S1")
+        .unwrap()
+        .display_name,
+      "Efren (fixed)"
+    );
 
-    // Corrupting the sidecar while review is open reports the error but keeps the last
-    // good names; repairing it clears the error.
-    std::fs::write(&path, "not json").unwrap();
+    // Corrupt automatic evidence while review is open: manual still resolves and the
+    // error is reported and cleared once the file is repaired.
+    std::fs::write(&auto_path, "not json").unwrap();
     state.refresh_speakers();
     assert!(
       state
         .speakers_error
         .as_deref()
         .unwrap_or("")
-        .contains("speakers.json"),
+        .contains("speakers.auto.json"),
       "{:?}",
       state.speakers_error
     );
-    assert_eq!(state.lines[1], "14:05:09 01·Efren (fixed)");
-    map.save_atomic(&path).expect("save repaired sidecar");
+    let rows = build_speaker_panel_rows(
+      &state.tracks,
+      &state.entry_list,
+      &state.manual_speakers,
+      &state.auto_speakers,
+    );
+    assert_eq!(
+      rows
+        .iter()
+        .find(|row| row.track_id == "01-mic" && row.label == "S1")
+        .unwrap()
+        .display_name,
+      "Efren (fixed)"
+    );
+    auto_saved.save_atomic(&auto_path).unwrap();
     state.refresh_speakers();
     assert!(state.speakers_error.is_none(), "{:?}", state.speakers_error);
 
-    // Corrupt sidecar falls back to the local label when opening review.
-    std::fs::write(&path, "not json").unwrap();
+    // Corrupt manual map at open: error is reported, automatic/legacy still resolve.
+    std::fs::write(&manual_path, "not json").unwrap();
     let mut broken = ReviewState::new(
       dir.clone(),
       started_time(),
-      vec!["01-mic".to_string()],
+      tracks.clone(),
       Vec::new(),
+      profiles.clone(),
       0,
       None,
       "Recording saved".to_string(),
@@ -1753,35 +2693,334 @@ mod tests {
       "{:?}",
       broken.speakers_error
     );
-    assert_eq!(broken.lines[1], "14:05:09 01·S1");
-    map
-      .save_atomic(&path)
-      .expect("repair sidecar while review open");
+    let rows = build_speaker_panel_rows(
+      &broken.tracks,
+      &broken.entry_list,
+      &broken.manual_speakers,
+      &broken.auto_speakers,
+    );
+    assert_eq!(
+      rows
+        .iter()
+        .find(|row| row.track_id == "01-mic" && row.label == "S1")
+        .unwrap()
+        .source,
+      IdentitySource::Local
+    );
+    assert_eq!(
+      rows
+        .iter()
+        .find(|row| row.track_id == "01-mic" && row.label == "S2")
+        .unwrap()
+        .display_name,
+      "Octavio"
+    );
+    manual_saved.save_atomic(&manual_path).unwrap();
     broken.refresh_speakers();
     assert!(
       broken.speakers_error.is_none(),
       "{:?}",
       broken.speakers_error
     );
-    assert_eq!(broken.lines[1], "14:05:09 01·Efren (fixed)");
+    let _ = std::fs::remove_dir_all(dir);
+  }
 
-    // Legacy embedded fields still resolve when no sidecar entry exists.
-    let legacy_dir = transcript_dir("review-sidecar-legacy");
-    write_transcript(
-      &legacy_dir,
-      &[entry("01-mic", 0, "S2", Some("Legacy Ada"), "legacy")],
+  #[test]
+  fn panel_lists_labels_with_manual_auto_and_candidates() {
+    let dir = transcript_dir("panel-rows");
+    let entries = vec![
+      entry("01-mic", 0, "S10", Some("Legacy"), "ten"),
+      entry("01-mic", 0, "S2", None, "two"),
+      entry("01-mic", 0, "S1", None, "one"),
+      entry("01-mic", 0, "U", None, "unassigned"),
+    ];
+    let manual_path = crate::speaker_map::session_speakers_path(&dir);
+    let auto_path = crate::speaker_map::session_auto_speakers_path(&dir);
+    set_manual_identity(&manual_path, "01-mic", "S2", None, Some("Efren")).unwrap();
+    let candidates = vec![crate::speakers::SpeakerCandidate {
+      profile_id: "spk_0003".to_string(),
+      name: Some("Grace".to_string()),
+      score: 0.58,
+    }];
+    crate::speaker_map::update_auto_evidence(
+      &auto_path,
+      "01-mic",
+      "S1",
+      crate::speaker_map::AutoEvidence {
+        speaker_id: None,
+        speaker_name: None,
+        speaker_score: None,
+        candidates: &candidates,
+      },
+    )
+    .unwrap();
+    set_manual_identity(&manual_path, "02-out", "S1", None, Some("Octavio")).unwrap();
+    let (manual, auto, error) = load_session_maps(&dir);
+    assert!(error.is_none(), "{error:?}");
+    let rows = build_speaker_panel_rows(&["01-mic".to_string()], &entries, &manual, &auto);
+    let keys: Vec<(&str, &str)> = rows
+      .iter()
+      .map(|row| (row.track_id.as_str(), row.label.as_str()))
+      .collect();
+    assert_eq!(
+      keys,
+      vec![
+        ("01-mic", "S1"),
+        ("01-mic", "S2"),
+        ("01-mic", "S10"),
+        ("01-mic", "U"),
+        ("02-out", "S1"),
+      ],
+      "labels sort S1, S2, S10, U and extra tracks append"
     );
-    let legacy = ReviewState::new(
-      legacy_dir.clone(),
+    assert_eq!(rows[0].source, IdentitySource::Local);
+    assert_eq!(rows[0].candidates, candidates);
+    assert_eq!(rows[0].display_name, "S1");
+    assert_eq!(speaker_row_text(&rows[0]), "01·S1  unmatched");
+    assert_eq!(rows[1].source, IdentitySource::Manual);
+    assert_eq!(speaker_row_text(&rows[1]), "01·S2  Efren  [manual]");
+    assert_eq!(rows[2].source, IdentitySource::Legacy);
+    assert_eq!(rows[2].display_name, "Legacy");
+    assert_eq!(rows[3].source, IdentitySource::Local);
+    assert_eq!(rows[4].display_name, "Octavio");
+    assert_eq!(rows[4].source, IdentitySource::Manual);
+    let _ = std::fs::remove_dir_all(dir);
+  }
+
+  #[test]
+  fn speaker_editor_manual_and_profile_actions() {
+    let (pulse, _calls) = fake_pulse();
+    let mut app = App::with_pulse(pulse, test_notes_root()).unwrap();
+    let dir = transcript_dir("speaker-editor");
+    let entries = vec![
+      entry("01-mic", 0, "S1", None, "first"),
+      entry("01-mic", 1_000, "S2", None, "second"),
+    ];
+    write_transcript(&dir, &entries);
+    let auto_path = crate::speaker_map::session_auto_speakers_path(&dir);
+    let candidates = vec![crate::speakers::SpeakerCandidate {
+      profile_id: "spk_0001".to_string(),
+      name: Some("Ada Q".to_string()),
+      score: 0.81,
+    }];
+    crate::speaker_map::update_auto_evidence(
+      &auto_path,
+      "01-mic",
+      "S1",
+      crate::speaker_map::AutoEvidence {
+        speaker_id: Some("spk_0001"),
+        speaker_name: Some("Ada Q"),
+        speaker_score: Some(0.81),
+        candidates: &candidates,
+      },
+    )
+    .unwrap();
+    let profiles = vec![
+      EnrolledProfile {
+        id: "spk_0001".to_string(),
+        name: Some("Ada Q".to_string()),
+      },
+      EnrolledProfile {
+        id: "spk_0002".to_string(),
+        name: Some("Octavio".to_string()),
+      },
+    ];
+    let state = ReviewState::new(
+      dir.clone(),
       started_time(),
       vec!["01-mic".to_string()],
+      Vec::new(),
+      profiles,
+      0,
+      None,
+      "Recording saved".to_string(),
+    );
+    app.mode = Mode::Review(state);
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    // Tab focuses the speaker panel; e opens the editor for the selected label.
+    app.handle_key(press(KeyCode::Tab)).unwrap();
+    assert!(app.speaker_panel.focused);
+    app.handle_key(press(KeyCode::Char('e'))).unwrap();
+    let edit = app.speaker_panel.edit.as_ref().expect("editor open");
+    assert_eq!(edit.label, "S1");
+    assert_eq!(edit.choices[0].id, "spk_0001");
+    assert_eq!(edit.choices[0].score, Some(0.81));
+    assert_eq!(edit.choices[1].id, "spk_0002");
+    assert_eq!(edit.choices[1].score, None);
+
+    // Pick the second enrolled profile.
+    app.handle_key(press(KeyCode::Down)).unwrap();
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert!(app.speaker_panel.edit.is_none());
+    let manual_path = crate::speaker_map::session_speakers_path(&dir);
+    let manual = SessionSpeakers::load(&manual_path).unwrap();
+    let entry = manual.entry("01-mic", "S1").expect("manual entry");
+    assert_eq!(entry.speaker_id.as_deref(), Some("spk_0002"));
+    assert_eq!(entry.speaker_name.as_deref(), Some("Octavio"));
+    let rows = app.speaker_rows().unwrap();
+    assert_eq!(rows[0].display_name, "Octavio");
+    assert_eq!(rows[0].source, IdentitySource::Manual);
+    assert!(
+      SessionAutoSpeakers::load(&auto_path)
+        .unwrap()
+        .entry("01-mic", "S1")
+        .is_some(),
+      "picking a profile must not touch the automatic evidence file"
+    );
+
+    // Restore automatic suggestion: deletes the manual entry, auto evidence remains.
+    app.handle_key(press(KeyCode::Char('e'))).unwrap();
+    app.handle_key(press(KeyCode::Char('r'))).unwrap();
+    assert!(app.speaker_panel.edit.is_none());
+    let manual = SessionSpeakers::load(&manual_path).unwrap();
+    assert!(manual.entry("01-mic", "S1").is_none());
+    let rows = app.speaker_rows().unwrap();
+    assert_eq!(rows[0].display_name, "Ada Q");
+    assert_eq!(rows[0].source, IdentitySource::Auto);
+
+    // Manual name entry for an unenrolled/confused speaker via the explicit final row.
+    app.handle_key(press(KeyCode::Char('e'))).unwrap();
+    app.handle_key(press(KeyCode::Down)).unwrap();
+    app.handle_key(press(KeyCode::Down)).unwrap();
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert!(matches!(
+      app.speaker_panel.edit.as_ref().unwrap().mode,
+      SpeakerEditMode::Manual { .. }
+    ));
+    for character in "Efren".chars() {
+      app
+        .handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE))
+        .unwrap();
+    }
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert!(app.speaker_panel.edit.is_none());
+    let manual = SessionSpeakers::load(&manual_path).unwrap();
+    let entry = manual.entry("01-mic", "S1").expect("manual name");
+    assert!(entry.speaker_id.is_none());
+    assert_eq!(entry.speaker_name.as_deref(), Some("Efren"));
+    let rows = app.speaker_rows().unwrap();
+    assert_eq!(rows[0].display_name, "Efren");
+    assert_eq!(rows[0].source, IdentitySource::Manual);
+
+    // The `m` shortcut still enters manual mode; Escape backs out to the list, then
+    // cancels without changing the map.
+    app.handle_key(press(KeyCode::Char('e'))).unwrap();
+    app.handle_key(press(KeyCode::Char('m'))).unwrap();
+    assert!(matches!(
+      app.speaker_panel.edit.as_ref().unwrap().mode,
+      SpeakerEditMode::Manual { .. }
+    ));
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert!(matches!(
+      app.speaker_panel.edit.as_ref().unwrap().mode,
+      SpeakerEditMode::Choose
+    ));
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert!(app.speaker_panel.edit.is_none());
+    assert_eq!(
+      SessionSpeakers::load(&manual_path)
+        .unwrap()
+        .entry("01-mic", "S1")
+        .unwrap()
+        .speaker_name
+        .as_deref(),
+      Some("Efren")
+    );
+
+    // Panel navigation selects the next label (S2) before opening the editor.
+    app.handle_key(press(KeyCode::Down)).unwrap();
+    app.handle_key(press(KeyCode::Char('e'))).unwrap();
+    assert_eq!(app.speaker_panel.edit.as_ref().unwrap().label, "S2");
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+  }
+
+  #[test]
+  fn text_input_editing_handles_cursor_and_backspace() {
+    let mut input = String::from("Efren");
+    let mut cursor = 2usize;
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    assert!(edit_text_input(
+      &mut input,
+      &mut cursor,
+      &key(KeyCode::Left)
+    ));
+    assert_eq!(cursor, 1);
+    assert!(edit_text_input(
+      &mut input,
+      &mut cursor,
+      &key(KeyCode::Char('x'))
+    ));
+    assert_eq!(input, "Exfren");
+    assert_eq!(cursor, 2);
+    assert!(edit_text_input(
+      &mut input,
+      &mut cursor,
+      &key(KeyCode::Backspace)
+    ));
+    assert_eq!(input, "Efren");
+    assert_eq!(cursor, 1);
+    assert!(edit_text_input(
+      &mut input,
+      &mut cursor,
+      &key(KeyCode::Delete)
+    ));
+    assert_eq!(input, "Eren");
+    assert!(edit_text_input(&mut input, &mut cursor, &key(KeyCode::End)));
+    assert_eq!(cursor, 4);
+    assert_eq!(render_text_with_cursor(&input, cursor), "Eren▏");
+  }
+
+  #[test]
+  fn split_workspace_hides_panel_on_narrow_terminals() {
+    let wide = Rect {
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 30,
+    };
+    let (left, right) = split_workspace(wide);
+    assert!(right.is_some());
+    assert!(left.width >= 24);
+    assert_eq!(right.unwrap().width, 44, "33 cols + one third");
+    let narrow = Rect {
+      x: 0,
+      y: 0,
+      width: 50,
+      height: 30,
+    };
+    assert!(split_workspace(narrow).1.is_none());
+  }
+
+  #[test]
+  fn hidden_panel_does_not_capture_panel_keys() {
+    let (pulse, _calls) = fake_pulse();
+    let mut app = App::with_pulse(pulse, test_notes_root()).unwrap();
+    let dir = transcript_dir("hidden-panel-keys");
+    let entries = vec![entry("01-mic", 0, "S1", None, "first")];
+    write_transcript(&dir, &entries);
+    let state = ReviewState::new(
+      dir.clone(),
+      started_time(),
+      vec!["01-mic".to_string()],
+      Vec::new(),
       Vec::new(),
       0,
       None,
       "Recording saved".to_string(),
     );
-    assert_eq!(legacy.lines[1], "14:05:09 01·Legacy Ada");
-    let _ = std::fs::remove_dir_all(legacy_dir);
+    app.mode = Mode::Review(state);
+    app.speaker_panel.visible = false;
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    app.handle_key(press(KeyCode::Tab)).unwrap();
+    assert!(!app.speaker_panel.focused);
+    app.handle_key(press(KeyCode::Char('e'))).unwrap();
+    assert!(
+      app.speaker_panel.edit.is_none(),
+      "hidden panel must not open its editor"
+    );
     let _ = std::fs::remove_dir_all(dir);
   }
 
@@ -1809,12 +3048,12 @@ mod tests {
   }
 
   #[test]
-  fn header_colors_time_and_name_differently() {
-    let rows = wrap_header_line("14:05:09", "01·Ada Q", 80);
+  fn header_colors_time_and_label_differently() {
+    let rows = wrap_header_line("14:05:09", "01·S2", 80);
     assert_eq!(rows.len(), 1);
     let spans = &rows[0].spans;
     let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
-    assert_eq!(text, "14:05:09 01·Ada Q");
+    assert_eq!(text, "14:05:09 01·S2");
     assert_eq!(spans[0].style.fg, Some(Color::Cyan));
     assert_eq!(spans[1].content.as_ref(), " ");
     assert!(
@@ -1942,7 +3181,7 @@ mod tests {
         "── 01-mic ──".to_string(),
         "14:05:09 01·S1".to_string(),
         "first".to_string(),
-        "14:05:10 01·Ada Q".to_string(),
+        "14:05:10 01·S2".to_string(),
         "second".to_string(),
         "── 02-out ──".to_string(),
         "14:05:09 02·U".to_string(),
@@ -1959,6 +3198,7 @@ mod tests {
       dir.clone(),
       started_time(),
       vec!["01-mic".to_string(), "02-out".to_string()],
+      Vec::new(),
       Vec::new(),
       0,
       None,
@@ -1981,6 +3221,7 @@ mod tests {
       dir.clone(),
       started_time(),
       vec!["01-mic".to_string()],
+      Vec::new(),
       Vec::new(),
       0,
       None,
